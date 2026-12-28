@@ -3,6 +3,33 @@
 Double-click **Photo Deduplicator.command** on this Mac. Drag local photos
 or folders into the window, or use **Add photos** and **Add folder**.
 Choose the destination with **Change…**, then **Deduplicate and resize**.
+## Choosing a matching mode
+
+| Mode | Sensitivity | Use for |
+| --- | --- | --- |
+| Exact | Off | Identical decoded pixels and color profile only |
+| Conservative | 4 | Close copies such as resized or recompressed images |
+| Balanced (default) | 10 | Minor changes in detail or lighting |
+| Aggressive | 16 | Broader comparisons such as bursts of shots |
+
+Move **Sensitivity** from 1 to 20 to adjust a visual preset. Higher values
+allow more differences. The numbers are thresholds, not confidence percentages.
+The app compares a 63-bit perceptual hash of the full image and checks an
+8 × 8 grid of colors. Above sensitivity 4, borderline pairs up to four bits
+over the threshold also get a second comparison. If the central 60% of each
+dimension has enough contrast, the mean of the full and central distances
+can qualify a pair for review. The full-image color check still applies. The app can miss matches after heavy cropping or rotation and
+can suggest unrelated pictures with similar layouts.
+
+The desktop app shows possible matches side by side before exporting.
+It preselects one version per group based on pixel count and edge sharpness.
+Check all the versions you want, or select **Keep all in group**. Use **Back**
+to revise a choice, then **Export selection** on the last group. **Cancel export**
+leaves the destination untouched. If there are no similar groups the export
+starts automatically. Exact copies are always collapsed into one.
+
+## Output
+
 Each run creates a new dated folder. **Show output folder** opens it in Finder.
 
 - Runs locally. The source files are never edited or deleted.
@@ -10,8 +37,7 @@ Each run creates a new dated folder. **Show output folder** opens it in Finder.
   and previous export folders. Selecting the same path twice counts it once.
 - Compares decoded pixels after orientation correction, before resizing.
   Matching images with different filenames or EXIF metadata are grouped.
-  Differing color profiles are treated separately. Similar shots, crops and
-  lossy re-encodings with different pixels are kept.
+  Only exact matches are grouped automatically without review.
 - Produces about 1,000,000 pixels per large photo, keeping proportions.
   Smaller images retain their dimensions. Output is JPEG quality 92 or PNG
   for transparency. Smaller pictures can still be re-encoded.
@@ -33,7 +59,7 @@ python3 -m venv .venv
 .venv/bin/python app.py
 ```
 
-For unattended export, provide one or more files or directories and a destination:
+For unattended exact-only export, provide one or more files or directories and a destination:
 
 ```sh
 .venv/bin/python photos.py ~/Pictures/Trip ~/Pictures/Other -o ~/Pictures/Exports

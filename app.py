@@ -1,11 +1,16 @@
 """Desktop interface for Photo Deduplicator."""
 import sys
+from threading import Event
+from collections import Counter
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal, QUrl, QStandardPaths, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
                                QPushButton, QProgressBar, QVBoxLayout, QWidget)
-from photos import run, EXTENSIONS
+from PySide6.QtWidgets import QComboBox, QSlider, QDialog
+from photos import run, analyze, EXTENSIONS
+from similarity import PRESETS, exclusions
+from review import Review
 
 
 class Export(QThread):
@@ -13,14 +18,36 @@ class Export(QThread):
     result = Signal(object, object)
     failed = Signal(str)
 
-    def __init__(self, sources, destination):
+    scanning = Signal(int, int, str)
+    review = Signal(object)
+
+    def __init__(self, sources, destination, mode, limit):
         super().__init__()
         self.sources, self.destination = sources, destination
+        self.mode, self.limit = mode, limit
+        self.decided = Event()
+        self.choices = None
 
     def run(self):
         try:
+            scan = None
+            skipped = {}
+            if self.mode != "Exact":
+                files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
+                                                self.isInterruptionRequested)
+                scan = files, errors
+                if groups and not self.isInterruptionRequested():
+                    self.review.emit(groups)
+                    while not self.decided.wait(.1):
+                        if self.isInterruptionRequested():
+                            break
+                    if self.choices is None or self.isInterruptionRequested():
+                        self.result.emit(None, Counter())
+                        return
+                    skipped = exclusions(groups, self.choices)
             self.result.emit(*run(self.sources, self.destination, self.update.emit,
-                                  self.isInterruptionRequested))
+                                  self.isInterruptionRequested, scan=scan, skipped=skipped,
+                                  settings=dict(mode=self.mode, threshold=self.limit)))
         except Exception as error:
             self.failed.emit(str(error))
 
@@ -30,7 +57,7 @@ class Window(QWidget):
         super().__init__()
         self.setWindowTitle("Photo Deduplicator")
         self.setAcceptDrops(True)
-        self.resize(660, 530)
+        self.resize(680, 660)
         self.setMinimumWidth(540)
         self.files = []
         self.destination = Path(QStandardPaths.writableLocation(
@@ -48,6 +75,9 @@ class Window(QWidget):
             QPushButton:disabled {background:#e5e9e4; color:#71877f}
             QPushButton#main:enabled {background:#176354; color:white; border:0; padding:14px}
             QPushButton#main:hover:enabled {background:#104c41}
+            QComboBox {background:white; border:1px solid #c1d1cb; border-radius:8px; padding:8px}
+            QSlider::groove:horizontal {height:5px; background:#ccdad3; border-radius:2px}
+            QSlider::handle:horizontal {background:#176354; width:16px; margin:-6px 0; border-radius:8px}
             QProgressBar {background:#dfe6df; border:0; border-radius:4px; max-height:8px}
             QProgressBar::chunk {background:#388672; border-radius:4px}
         """)
@@ -79,6 +109,27 @@ class Window(QWidget):
             self.choices.append(button)
             row.addWidget(button)
         box.addSpacing(6)
+        label("MATCHING MODE", "section")
+        controls = QHBoxLayout()
+        box.addLayout(controls)
+        self.mode = QComboBox()
+        self.mode.addItems(list(PRESETS))
+        self.mode.setMinimumWidth(158)
+        self.mode.setCurrentText("Balanced")
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(1, 20)
+        self.slider.setAccessibleName("Similarity sensitivity")
+        self.level = QLabel()
+        self.level.setMinimumWidth(60)
+        controls.addWidget(self.mode)
+        controls.addWidget(QLabel("Sensitivity"))
+        controls.addWidget(self.slider, 1)
+        controls.addWidget(self.level)
+        self.choices.extend([self.mode, self.slider])
+        self.help = label("")
+        self.mode.currentTextChanged.connect(self.preset)
+        self.slider.valueChanged.connect(lambda value: self.level.setText(f"{value} / 20"))
+        self.preset("Balanced")
         label("SAVE A NEW FOLDER IN", "section")
         row = QHBoxLayout()
         box.addLayout(row)
@@ -105,6 +156,34 @@ class Window(QWidget):
         self.action.setEnabled(False)
         self.action.clicked.connect(self.start_or_stop)
         box.addWidget(self.action)
+
+    def preset(self, mode):
+        self.slider.setEnabled(mode != "Exact")
+        if mode == "Exact":
+            self.level.setText("Off")
+            self.help.setText("Only identical pixels are grouped. No review needed.")
+        else:
+            self.slider.setValue(PRESETS[mode])
+            self.level.setText(f"{self.slider.value()} / 20")
+            self.help.setText("Higher sensitivity finds more potential matches for side-by-side review.")
+
+    def scanning(self, i, total, name):
+        self.progress.setRange(0, total)
+        self.progress.setValue(i)
+        self.status.setText(f"Comparing photos  ·  {min(i+1, total)} of {total}  ·  {name[:42]}")
+
+    def review(self, groups):
+        job = self.job
+        if not job or job.isInterruptionRequested():
+            return
+        self.status.setText(f"Reviewing {len(groups)} groups of similar photos")
+        try:
+            dialog = Review(groups, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                job.choices = dialog.choices
+            dialog.deleteLater()
+        finally:
+            job.decided.set()
 
     def add(self, paths):
         self.files = list(dict.fromkeys(self.files + [Path(p) for p in paths]))
@@ -160,7 +239,11 @@ class Window(QWidget):
         self.action.setText("Stop")
         self.progress.setRange(0, 0)
         self.status.setText("Looking for photos…")
-        self.job = Export(self.files.copy(), self.destination)
+        mode = self.mode.currentText()
+        self.job = Export(self.files.copy(), self.destination, mode,
+                          0 if mode == "Exact" else self.slider.value())
+        self.job.scanning.connect(self.scanning)
+        self.job.review.connect(self.review)
         self.job.update.connect(self.update_progress)
         self.job.result.connect(self.complete)
         self.job.failed.connect(self.failure)
@@ -176,13 +259,16 @@ class Window(QWidget):
     def complete(self, folder, counts):
         stopped = folder is None or counts["remaining"]
         self.progress.setRange(0, 100)
-        total = counts["exported"] + counts["duplicate"] + counts["error"] + counts["remaining"]
+        total = sum(counts.values())
         self.progress.setValue(round(100 * (total - counts["remaining"]) / max(1, total)))
         self.output = folder
         self.open_folder.setVisible(folder is not None)
+        if folder is None:
+            self.status.setText("Cancelled. No files were exported.")
+            return
         self.status.setText(("Stopped" if stopped else "Complete") +
                             f"  ·  {counts['exported']} saved  ·  {counts['duplicate']} duplicates"
-                            f"  ·  {counts['error']} errors" +
+                            f"  ·  {counts['similar']} similar skipped  ·  {counts['error']} errors" +
                             ("\nSee report.json for details." if counts["error"] else ""))
 
     def failure(self, message):
@@ -195,6 +281,7 @@ class Window(QWidget):
         self.job = None
         for button in self.choices:
             button.setEnabled(True)
+        self.slider.setEnabled(self.mode.currentText() != "Exact")
         self.action.setEnabled(True)
         self.action.setText("Deduplicate and resize")
 

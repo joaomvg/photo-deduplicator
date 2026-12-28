@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
+from similarity import describe, group_matches
 from pillow_heif import register_heif_opener
 
 register_heif_opener()
@@ -102,7 +103,7 @@ def save_photo(image, folder, stem, profile, metadata):
     return path.name, size
 
 
-def process(path, folder, seen):
+def decode(path):
     with Image.open(path) as source:
         if getattr(source, "is_animated", False) or getattr(source, "n_frames", 1) > 1:
             raise ValueError("Multi-frame image skipped")
@@ -115,33 +116,65 @@ def process(path, folder, seen):
         mode = "RGBA" if alpha else "RGB"
         if image.mode != mode:
             image = image.convert(mode)
-        key = fingerprint(image, profile)
-        if key in seen:
-            kept = seen[key]
-            # Prefer the copy carrying the capture date if only one has it.
-            if metadata and not kept["dated"]:
-                output = folder / kept["output"]
-                stream = tempfile.NamedTemporaryFile(dir=folder, delete=False)
-                temp = Path(stream.name)
-                try:
-                    with stream:
-                        resized = image.resize(tuple(kept["size"]), Image.Resampling.LANCZOS)
-                        resized.save(stream, format="PNG" if alpha else "JPEG",
-                                     quality=92, icc_profile=profile, exif=metadata)
-                    temp.replace(output)
-                finally:
-                    temp.unlink(missing_ok=True)
-                kept["dated"] = True
-                kept["date_source"] = str(path)
-            return dict(status="duplicate", output=kept["output"])
-        name, size = save_photo(image, folder, path.stem, profile, metadata)
-        record = dict(status="exported", output=name, size=size, dated=bool(metadata))
-        seen[key] = record
-        return record
+        return image, profile, metadata
 
 
-def run(sources, destination, progress=lambda *args: None, cancelled=lambda: False):
-    files, records = collect(sources, cancelled)
+def analyze(sources, limit, progress, cancelled):
+    files, errors = collect(sources, cancelled)
+    unique = {}
+    for i, path in enumerate(files):
+        if cancelled():
+            return [], [], []
+        progress(i, len(files), path.name)
+        try:
+            image, profile, _ = decode(path)
+            key = fingerprint(image, profile)
+            if key in unique:
+                unique[key].copies.append(path)
+            else:
+                unique[key] = describe(path, image)
+            del image
+        except Exception as error:
+            errors.append(dict(source=str(path), status="error", detail=str(error)))
+    progress(len(files), len(files), "Grouping similar images…")
+    candidates = list(unique.values())
+    paths = sorted(p for item in candidates for p in [item.path, *item.copies])
+    return paths, errors, group_matches(candidates, limit, cancelled)
+
+
+def process(path, folder, seen):
+    image, profile, metadata = decode(path)
+    alpha = image.mode == "RGBA"
+    key = fingerprint(image, profile)
+    if key in seen:
+        kept = seen[key]
+        # Prefer the copy carrying the capture date if only one has it.
+        if metadata and not kept["dated"]:
+            output = folder / kept["output"]
+            stream = tempfile.NamedTemporaryFile(dir=folder, delete=False)
+            temp = Path(stream.name)
+            try:
+                with stream:
+                    resized = image.resize(tuple(kept["size"]), Image.Resampling.LANCZOS)
+                    resized.save(stream, format="PNG" if alpha else "JPEG",
+                                 quality=92, icc_profile=profile, exif=metadata)
+                temp.replace(output)
+            finally:
+                temp.unlink(missing_ok=True)
+            kept["dated"] = True
+            kept["date_source"] = str(path)
+        return dict(status="duplicate", output=kept["output"])
+    name, size = save_photo(image, folder, path.stem, profile, metadata)
+    record = dict(status="exported", output=name, size=size, dated=bool(metadata))
+    seen[key] = record
+    return record
+
+
+def run(sources, destination, progress=lambda *args: None, cancelled=lambda: False,
+        *, scan=None, skipped=None, settings=None):
+    files, records = collect(sources, cancelled) if scan is None else scan
+    records = list(records)
+    skipped = skipped or {}
     if cancelled():
         return None, Counter()
     if not files and not records:
@@ -160,7 +193,10 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
             break
         progress(i, len(files), path.name, counts.copy())
         try:
-            record = process(path, folder, seen)
+            if path in skipped:
+                record = dict(status="similar", kept_source=str(skipped[path]))
+            else:
+                record = process(path, folder, seen)
         except Exception as error:
             record = dict(status="error", detail=str(error))
         record["source"] = str(path)
@@ -168,7 +204,7 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
         remaining -= 1
         counts[record["status"]] += 1
     counts["remaining"] = remaining
-    report = dict(counts=counts, photos=records)
+    report = dict(counts=counts, photos=records, settings=settings or {"mode": "Exact"})
     (folder / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return folder, counts
 
