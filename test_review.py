@@ -68,3 +68,30 @@ class ReviewTest(unittest.TestCase):
         self.wait(lambda: self.window.job is None)
         self.assertIn("Cancelled", self.window.status.text())
         self.assertFalse(list(self.root.glob("Photos 1MP*")))
+
+    def test_activity_log_includes_review_and_export(self):
+        def accept():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, Review) and dialog.forward.isEnabled():
+                dialog.forward.click()
+            elif self.window.job:
+                QTimer.singleShot(30, accept)
+        self.window.action.click()
+        QTimer.singleShot(30, accept)
+        self.wait(lambda: self.window.job is None)
+        log = (self.window.output / "activity.log").read_text()
+        self.assertEqual(self.window.activity.toPlainText(), log.rstrip())
+        for message in ("Scanning", "Analyzing", "Exact duplicate", "Grouping",
+                        "recommended", "selected", "Skipped after review",
+                        "resized from", "Complete"):
+            self.assertIn(message, log)
+
+    def test_exact_activity_log_reports_errors(self):
+        (self.root / "bad.jpg").write_bytes(b"bad")
+        self.window.mode.setCurrentText("Exact")
+        self.window.action.click()
+        self.wait(lambda: self.window.job is None)
+        log = (self.window.output / "activity.log").read_text()
+        self.assertIn("Export error — bad.jpg", log)
+        self.assertIn("errors: 1", log)
+        self.assertNotIn("Grouping", log)

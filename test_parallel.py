@@ -3,11 +3,26 @@ from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import unittest
 
-from photos import analyze, ordered_work, run
+from photos import analyze, ordered_work, run, worker_count
+from activity import CpuMeter
+from unittest.mock import patch
 from test_similarity import fixtures
 
 
 class ParallelTest(unittest.TestCase):
+    def test_worker_limit(self):
+        with patch("photos.cpu_count", return_value=8):
+            self.assertEqual(worker_count(100), 4)
+            self.assertEqual(worker_count(2), 2)
+            self.assertEqual(worker_count(100, 1), 1)
+
+    def test_cpu_meter_counts_fractional_cores(self):
+        with patch("activity.time.perf_counter", side_effect=[10, 10.5, 11]), \
+             patch("activity.time.process_time", side_effect=[4, 5.25, 5.5]):
+            meter = CpuMeter()
+            self.assertEqual(meter.sample(), 2.5)
+            self.assertEqual(meter.sample(), 0.5)
+
     def test_overlap_with_ordered_results(self):
         both = Barrier(2, timeout=5)
         second_done = Event()

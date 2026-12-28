@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 from similarity import describe, group_matches
+from activity import activity_log, CpuMeter, cpu_count
 from pillow_heif import register_heif_opener
 
 register_heif_opener()
@@ -118,15 +119,19 @@ def decode(path):
         return image, profile, metadata
 
 
+def worker_count(total, workers=None):
+    if workers is None:
+        workers = min(4, cpu_count())
+    if workers < 1:
+        raise ValueError("Worker count must be positive")
+    return min(total, workers)
+
+
 def ordered_work(paths, operation, cancelled, workers=None):
     """Run at most one outstanding task per worker, yielding in source order."""
     if not paths or cancelled():
         return
-    if workers is None:
-        workers = min(4, os.cpu_count() or 1)
-    workers = min(workers, len(paths))
-    if workers < 1:
-        raise ValueError("Worker count must be positive")
+    workers = worker_count(len(paths), workers)
 
     def attempt(path):
         try:
@@ -165,6 +170,16 @@ def ordered_work(paths, operation, cancelled, workers=None):
                 future.cancel()
 
 
+def measured_work(stage, files, operation, cancelled, workers, log):
+    if not files:
+        return
+    count = worker_count(len(files), workers)
+    log(f"{stage} — photo workers: {count} · logical CPUs available: {cpu_count()}")
+    meter = CpuMeter()
+    yield from ordered_work(files, operation, cancelled, count)
+    log(f"{stage} — average CPU use: {meter.sample():.2f} cores")
+
+
 def analyze_photo(path):
     image, profile, _ = decode(path)
     try:
@@ -173,39 +188,74 @@ def analyze_photo(path):
         image.close()
 
 
-def analyze(sources, limit, progress, cancelled, *, workers=None):
+def scan_files(sources, cancelled, log):
+    log("Scanning folders for supported images…")
     files, errors = collect(sources, cancelled)
+    for error in errors:
+        log(f"Scan error — {error['source']} — {error['detail']}")
+    if not cancelled():
+        log(f"Found {len(files)} image files")
+    return files, errors
+
+
+def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: None, grouping=None):
+    files, errors = scan_files(sources, cancelled, log)
+    if cancelled():
+        return [], [], []
+    log("Analyzing photos — comparing pixels, color, structure and sharpness")
     unique = {}
-    tasks = ordered_work(files, analyze_photo, cancelled, workers)
+    tasks = measured_work("Analysis", files, analyze_photo, cancelled, workers, log)
     for i, (path, result, error) in enumerate(tasks):
         progress(i, len(files), path.name)
         if error is not None:
             errors.append(dict(source=str(path), status="error", detail=error))
+            log(f"Analysis error — {path.name} — {error}")
             continue
         key, candidate = result
         if key in unique:
             unique[key].copies.append(path)
+            log(f"Exact duplicate — {path.name} matches {unique[key].path.name}")
         else:
             unique[key] = candidate
+            w, h = candidate.size
+            log(f"Analyzed {i+1}/{len(files)} — {path.name} ({w} × {h})")
     if cancelled():
         return [], [], []
-    progress(len(files), len(files), "Grouping similar images…")
+    log(f"Grouping {len(unique)} unique photos by visual similarity")
+    if grouping:
+        grouping(0, len(unique))
+
+    def group_progress(done, total):
+        if grouping:
+            grouping(done, total)
+        if total >= 100:
+            log(f"Grouping — checked {done} of {total} unique photos")
+
     candidates = list(unique.values())
     paths = sorted(p for item in candidates for p in [item.path, *item.copies])
-    return paths, errors, group_matches(candidates, limit, cancelled)
+    meter = CpuMeter()
+    groups = group_matches(candidates, limit, cancelled, group_progress)
+    if candidates:
+        log(f"Grouping — average CPU use: {meter.sample():.2f} cores")
+    if not cancelled():
+        log(f"Grouping finished — groups to review: {len(groups)}")
+        for number, group in enumerate(groups, 1):
+            log(f"Group {number} — {len(group)} versions, recommended {group[0].path.name}")
+    return paths, errors, groups
 
 
 def prepare_export(path):
     image, profile, metadata = decode(path)
     key = fingerprint(image, profile)
-    size = target_size(*image.size)
-    if size != image.size:
+    original_size = image.size
+    size = target_size(*original_size)
+    if size != original_size:
         image = image.resize(size, Image.Resampling.LANCZOS)
-    return key, image, profile, metadata
+    return key, image, profile, metadata, original_size
 
 
 def process(path, folder, seen, prepared):
-    key, image, profile, metadata = prepared
+    key, image, profile, metadata, original_size = prepared
     alpha = image.mode == "RGBA"
     if key in seen:
         kept = seen[key]
@@ -225,17 +275,34 @@ def process(path, folder, seen, prepared):
             kept["date_source"] = str(path)
         return dict(status="duplicate", output=kept["output"])
     name, size = save_photo(image, folder, path.stem, profile, metadata)
-    record = dict(status="exported", output=name, size=size, dated=bool(metadata))
+    record = dict(status="exported", output=name, size=size, original_size=original_size, dated=bool(metadata))
     seen[key] = record
     return record
 
 
+def outcome(path, record):
+    status = record["status"]
+    if status == "error":
+        return f"Export error — {path.name} — {record['detail']}"
+    if status == "similar":
+        return f"Skipped after review — {path.name} (selected {Path(record['kept_source']).name})"
+    if status == "duplicate":
+        return f"Exact duplicate — {path.name} shares {record['output']}"
+    w, h = record["size"]
+    old_w, old_h = record["original_size"]
+    dimensions = f"{w} × {h}"
+    if (w, h) != (old_w, old_h):
+        dimensions = f"resized from {old_w} × {old_h} to {dimensions}"
+    return f"Saved {path.name} → {record['output']} ({dimensions})"
+
+
 def run(sources, destination, progress=lambda *args: None, cancelled=lambda: False,
-        *, scan=None, skipped=None, settings=None, workers=None):
-    files, records = collect(sources, cancelled) if scan is None else scan
+        *, scan=None, skipped=None, settings=None, workers=None, log=lambda _: None):
+    files, records = scan_files(sources, cancelled, log) if scan is None else scan
     records = list(records)
     skipped = skipped or {}
     if cancelled():
+        log("Cancelled before export. No files written.")
         return None, Counter()
     if not files and not records:
         raise ValueError("No supported photos found in this selection.")
@@ -245,6 +312,11 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
     folder = parent / name
     folder.mkdir()
     (folder / MARKER).touch()
+    log(f"Exporting to {folder}")
+    if scan is None:
+        log("Checking exact duplicates and resizing photos")
+    else:
+        log("Resizing selected photos and saving copies")
     seen = {}
     counts = Counter(item["status"] for item in records)
     remaining = len(files)
@@ -253,7 +325,7 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
         return None if path in skipped else prepare_export(path)
 
     # Only the coordinator writes files and changes the duplicate index.
-    tasks = ordered_work(files, prepare, cancelled, workers)
+    tasks = measured_work("Export", files, prepare, cancelled, workers, log)
     for i, (path, prepared, error) in enumerate(tasks):
         progress(i, len(files), path.name, counts.copy())
         try:
@@ -269,9 +341,13 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
         records.append(record)
         remaining -= 1
         counts[record["status"]] += 1
+        log(outcome(path, record))
     counts["remaining"] = remaining
     report = dict(counts=counts, photos=records, settings=settings or {"mode": "Exact"})
     (folder / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    state = f"Stopped with {remaining} remaining" if remaining else "Complete"
+    log(f"{state} — saved: {counts['exported']}, exact duplicates: {counts['duplicate']}, "
+        f"skipped after review: {counts['similar']}, errors: {counts['error']}")
     return folder, counts
 
 
@@ -282,7 +358,7 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, choices=range(1, 5),
                         help="Parallel photo workers (default: up to four)")
     args = parser.parse_args()
-    folder, counts = run(args.sources, args.output, workers=args.workers)
-    print(folder)
-    print(dict(counts))
+    with activity_log(lambda line: print(line, flush=True)) as (log, save):
+        folder, counts = run(args.sources, args.output, workers=args.workers, log=log)
+        save(folder)
     raise SystemExit(1 if counts["error"] else 0)

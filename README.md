@@ -28,6 +28,24 @@ to revise a choice, then **Export selection** on the last group. **Cancel export
 leaves the destination untouched. If there are no similar groups the export
 starts automatically. Exact copies are always collapsed into one.
 
+## Activity log
+
+The desktop app shows the latest 500 timestamped messages during each run.
+Scroll through the activity log to see scanning, analysis, grouping progress,
+review selections, output sizes, skipped copies and errors. Exact mode skips
+visual grouping and review. Command-line exports print activity to the terminal.
+
+The live CPU meter refreshes every half second. It divides the app's CPU
+time by elapsed time, so 2.5 cores means the equivalent of two and a half
+busy logical CPUs. The log shows the configured photo workers and average
+CPU use for each processing stage. Time spent waiting for review is excluded
+from stage averages.
+
+Choose **Show output folder** to find the full **activity.log** beside
+**report.json**. Both files may contain private filenames and paths.
+Cancelling before export leaves no folder. Stopping during export keeps a
+log and a summary of the work completed.
+
 ## Output
 
 Each run creates a new dated folder. **Show output folder** opens it in Finder.

@@ -83,11 +83,13 @@ def describe(path, image):
                      center_signature=center_hash)
 
 
-def group_matches(candidates, limit, cancelled=lambda: False):
+def group_matches(candidates, limit, cancelled=lambda: False, progress=None):
     # Compare directly with each group's strongest image, avoiding chains of
     # weak matches that would otherwise join unrelated scenes.
     groups = []
-    for photo in sorted(candidates, key=lambda x: x.quality, reverse=True):
+    total = len(candidates)
+    interval = max(1, (total + 19) // 20)
+    for i, photo in enumerate(sorted(candidates, key=lambda x: x.quality, reverse=True), 1):
         if cancelled():
             return []
         best = None
@@ -101,6 +103,8 @@ def group_matches(candidates, limit, cancelled=lambda: False):
             groups.append([photo])
         else:
             best.append(photo)
+        if progress and (i == total or i % interval == 0):
+            progress(i, total)
     return [g for g in groups if len(g) > 1]
 
 

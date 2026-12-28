@@ -3,11 +3,12 @@ import sys
 from threading import Event
 from collections import Counter
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QUrl, QStandardPaths, Qt
+from PySide6.QtCore import QThread, QTimer, Signal, QUrl, QStandardPaths, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
                                QPushButton, QProgressBar, QVBoxLayout, QWidget)
-from PySide6.QtWidgets import QComboBox, QSlider, QDialog
+from PySide6.QtWidgets import QComboBox, QSlider, QDialog, QPlainTextEdit
+from activity import activity_log, CpuMeter, cpu_count
 from photos import run, analyze, EXTENSIONS
 from similarity import PRESETS, exclusions
 from review import Review
@@ -18,6 +19,8 @@ class Export(QThread):
     result = Signal(object, object)
     failed = Signal(str)
 
+    activity = Signal(str)
+    grouping = Signal(int, int)
     scanning = Signal(int, int, str)
     review = Signal(object)
 
@@ -30,26 +33,39 @@ class Export(QThread):
 
     def run(self):
         try:
-            scan = None
-            skipped = {}
-            if self.mode != "Exact":
-                files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
-                                                self.isInterruptionRequested)
-                scan = files, errors
-                if groups and not self.isInterruptionRequested():
-                    self.review.emit(groups)
-                    while not self.decided.wait(.1):
-                        if self.isInterruptionRequested():
-                            break
-                    if self.choices is None or self.isInterruptionRequested():
-                        self.result.emit(None, Counter())
-                        return
-                    skipped = exclusions(groups, self.choices)
-            self.result.emit(*run(self.sources, self.destination, self.update.emit,
-                                  self.isInterruptionRequested, scan=scan, skipped=skipped,
-                                  settings=dict(mode=self.mode, threshold=self.limit)))
+            with activity_log(self.activity.emit) as (log, save):
+                folder, counts = self.export(log)
+                if folder is not None:
+                    save(folder)
+                self.result.emit(folder, counts)
         except Exception as error:
             self.failed.emit(str(error))
+
+    def export(self, log):
+        scan = None
+        skipped = {}
+        log(f"Starting {self.mode} mode" + (f" — sensitivity {self.limit}/20" if self.limit else ""))
+        if self.mode != "Exact":
+            files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
+                                            self.isInterruptionRequested, log=log,
+                                            grouping=self.grouping.emit)
+            scan = files, errors
+            if groups and not self.isInterruptionRequested():
+                log("Waiting for your review before exporting")
+                self.review.emit(groups)
+                while not self.decided.wait(.1):
+                    if self.isInterruptionRequested():
+                        break
+                if self.choices is None or self.isInterruptionRequested():
+                    log("Review cancelled. No files written.")
+                    return None, Counter()
+                skipped = exclusions(groups, self.choices)
+                for number, selected in enumerate(self.choices, 1):
+                    names = ", ".join(path.name for path in sorted(selected))
+                    log(f"Group {number} — selected {names}")
+        return run(self.sources, self.destination, self.update.emit,
+                   self.isInterruptionRequested, scan=scan, skipped=skipped, log=log,
+                   settings=dict(mode=self.mode, threshold=self.limit))
 
 
 class Window(QWidget):
@@ -147,6 +163,34 @@ class Window(QWidget):
         self.progress.setTextVisible(False)
         self.progress.setValue(0)
         box.addWidget(self.progress)
+        self.log_box = QWidget()
+        log_layout = QVBoxLayout(self.log_box)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        self.log_title = QLabel("ACTIVITY LOG")
+        self.log_title.setObjectName("section")
+        heading = QHBoxLayout()
+        heading.addWidget(self.log_title)
+        heading.addStretch()
+        self.cpu_label = QLabel()
+        self.cpu_label.setStyleSheet("font-size:13px; color:#427069")
+        self.cpu_label.setToolTip("CPU time used by the whole app over the last half second. "
+                                  "One core equals one fully busy logical CPU.")
+        heading.addWidget(self.cpu_label)
+        log_layout.addLayout(heading)
+        self.cpu_timer = QTimer(self)
+        self.cpu_timer.setInterval(500)
+        self.cpu_timer.timeout.connect(self.refresh_cpu)
+        self.activity = QPlainTextEdit()
+        self.activity.setReadOnly(True)
+        self.activity.setAccessibleName("Activity log")
+        self.activity.setMaximumBlockCount(500)
+        self.activity.setMinimumHeight(88)
+        self.activity.setMaximumHeight(165)
+        self.activity.setStyleSheet("background:white; border:1px solid #c1d1cb;"
+                                    "border-radius:8px; padding:5px; font-size:13px")
+        log_layout.addWidget(self.activity)
+        self.log_box.hide()
+        box.addWidget(self.log_box, 1)
         self.open_folder = QPushButton("Show output folder")
         self.open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output))))
         self.open_folder.hide()
@@ -167,16 +211,24 @@ class Window(QWidget):
             self.level.setText(f"{self.slider.value()} / 20")
             self.help.setText("Higher sensitivity finds more potential matches for side-by-side review.")
 
+    def refresh_cpu(self):
+        self.cpu_label.setText(f"CPU use  ·  {self.cpu_meter.sample():.1f} of {self.available} cores")
+
+    def grouping(self, done, total):
+        self.progress.setRange(0, max(1, total))
+        self.progress.setValue(done)
+        self.status.setText(f"Grouping similar photos  ·  {done} of {total} checked")
+
     def scanning(self, i, total, name):
         self.progress.setRange(0, total)
-        self.progress.setValue(i)
-        self.status.setText(f"Comparing photos  ·  {min(i+1, total)} of {total}  ·  {name[:42]}")
+        self.progress.setValue(i + 1)
+        self.status.setText(f"Analyzing photos  ·  {min(i+1, total)} of {total}  ·  {name[:42]}")
 
     def review(self, groups):
         job = self.job
         if not job or job.isInterruptionRequested():
             return
-        self.status.setText(f"Reviewing {len(groups)} groups of similar photos")
+        self.status.setText(f"Reviewing similar photos  ·  Groups: {len(groups)}")
         try:
             dialog = Review(groups, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -197,6 +249,7 @@ class Window(QWidget):
         self.status.setText("Includes subfolders. Smaller photos keep their dimensions.")
 
     def clear(self):
+        self.log_box.hide()
         self.files.clear()
         self.add([])
 
@@ -242,6 +295,14 @@ class Window(QWidget):
         mode = self.mode.currentText()
         self.job = Export(self.files.copy(), self.destination, mode,
                           0 if mode == "Exact" else self.slider.value())
+        self.activity.clear()
+        self.available = cpu_count()
+        self.cpu_meter = CpuMeter()
+        self.cpu_label.setText(f"{self.available} logical CPUs available")
+        self.cpu_timer.start()
+        self.log_box.show()
+        self.job.activity.connect(self.activity.appendPlainText)
+        self.job.grouping.connect(self.grouping)
         self.job.scanning.connect(self.scanning)
         self.job.review.connect(self.review)
         self.job.update.connect(self.update_progress)
@@ -253,8 +314,8 @@ class Window(QWidget):
     def update_progress(self, i, total, name, counts):
         self.progress.setRange(0, total)
         self.progress.setValue(i)
-        self.status.setText(f"{i+1} of {total}  ·  {name[:45]}\n"
-                            f"{counts['exported']} saved  ·  {counts['duplicate']} duplicates")
+        self.status.setText(f"Exporting  ·  {i+1} of {total}  ·  {name[:45]}\n"
+                            f"{counts['exported']} saved  ·  Duplicates: {counts['duplicate']}")
 
     def complete(self, folder, counts):
         stopped = folder is None or counts["remaining"]
@@ -267,8 +328,8 @@ class Window(QWidget):
             self.status.setText("Cancelled. No files were exported.")
             return
         self.status.setText(("Stopped" if stopped else "Complete") +
-                            f"  ·  {counts['exported']} saved  ·  {counts['duplicate']} duplicates"
-                            f"  ·  {counts['similar']} similar skipped  ·  {counts['error']} errors" +
+                            f"  ·  {counts['exported']} saved  ·  Duplicates: {counts['duplicate']}"
+                            f"  ·  Skipped after review: {counts['similar']}  ·  Errors: {counts['error']}" +
                             ("\nSee report.json for details." if counts["error"] else ""))
 
     def failure(self, message):
@@ -277,6 +338,8 @@ class Window(QWidget):
         self.status.setText(message)
 
     def finished(self):
+        self.cpu_timer.stop()
+        self.cpu_label.setText(f"{self.available} logical CPUs available")
         self.job.deleteLater()
         self.job = None
         for button in self.choices:
