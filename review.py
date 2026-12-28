@@ -1,4 +1,5 @@
 """Review similar images before the export begins."""
+from theme import flag
 from PIL import Image, ImageOps, ImageQt
 from PySide6.QtCore import Qt, QRunnable, QThreadPool, QObject, Signal
 from PySide6.QtGui import QPixmap
@@ -31,6 +32,7 @@ class Preview(QRunnable):
 class Review(QDialog):
     def __init__(self, groups, parent, preview=None):
         super().__init__(parent)
+        self.setObjectName("review")
         self.groups = groups
         self.preview = preview
         self.choices = [{group[0].path} for group in groups]
@@ -79,22 +81,27 @@ class Review(QDialog):
         self.back.setEnabled(page > 0)
         self.forward.setText("Export selection" if page == len(self.groups)-1 else "Next group")
         content = QWidget()
+        content.setObjectName("grid")
         grid = QGridLayout(content)
+        grid.setSpacing(14)
         grid.setContentsMargins(0, 0, 0, 0)
         for i, photo in enumerate(group):
             card = QWidget()
             card.setObjectName("card")
-            card.setStyleSheet("QWidget#card {border:1px solid #c1d1cb; border-radius:12px;}")
+
             grid.addWidget(card, i // 2, i % 2)
             stack = QVBoxLayout(card)
+            stack.setContentsMargins(14, 14, 14, 14)
+            stack.setSpacing(9)
             canvas = QLabel("Loading…")
-            canvas.setStyleSheet("background:#1b2826; color:white; border-radius:7px")
+            canvas.setStyleSheet("background:#22243d; color:white; border-radius:7px")
             canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
             canvas.setMinimumWidth(280)
             canvas.setFixedHeight(245)
             stack.addWidget(canvas)
             label = QLabel(photo.path.name)
             label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setObjectName("title")
             label.setWordWrap(True)
             label.setToolTip(str(photo.path))
             stack.addWidget(label)
@@ -127,6 +134,8 @@ class Review(QDialog):
 
     def sync(self):
         selected = {p for p, (_, box) in self.items.items() if box.isChecked()}
+        for _, check in self.items.values():
+            flag(check.parentWidget(), "selected", check.isChecked())
         self.choices[self.page] = selected
         self.count.setText(f"  {len(selected)} selected" if selected else "  Select at least one")
         self.forward.setEnabled(bool(selected) and self.loading == 0)

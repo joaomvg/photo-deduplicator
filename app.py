@@ -14,6 +14,8 @@ from photo_cache import DEFAULT_PARENT, CACHE_DIR, open_cache
 from photos import run, analyze, EXTENSIONS
 from similarity import PRESETS, exclusions
 from review import Review
+from theme import STYLE, graphic, illustration, flag
+from PySide6.QtGui import QIcon
 from faces import FaceScan, MODES
 
 
@@ -79,7 +81,7 @@ class Window(QWidget):
         super().__init__()
         self.setWindowTitle("Photo Deduplicator")
         self.setAcceptDrops(True)
-        self.resize(720, 745)
+        self.resize(940, 674)
         self.settings = QSettings("Photo Deduplicator", "Photo Deduplicator")
         self.cache_parent = Path(self.settings.value("cacheParent", str(DEFAULT_PARENT)))
         self.setMinimumWidth(540)
@@ -90,138 +92,81 @@ class Window(QWidget):
         if last and Path(last).is_dir():
             self.destination = Path(last)
         self.job = None
-        self.setStyleSheet("""
-            QWidget {background:#f5f6f1; color:#1b332f; font-size:15px}
-            QLabel#heading {font-size:30px; font-weight:700}
-            QLabel#section {font-size:12px; font-weight:700; color:#427069}
-            QLabel#drop {border:1px dashed #89aaa0; border-radius:12px;
-                         background:#ebf1ea; padding:16px; font-weight:600}
-            QPushButton {border:1px solid #c1d1cb; border-radius:9px; background:white;
-                         padding:10px 16px; font-weight:600}
-            QPushButton:hover {background:#dcebe3}
-            QPushButton:disabled {background:#e5e9e4; color:#71877f}
-            QPushButton#main:enabled {background:#176354; color:white; border:0; padding:14px}
-            QPushButton#main:hover:enabled {background:#104c41}
-            QComboBox {background:white; border:1px solid #c1d1cb; border-radius:8px; padding:8px}
-            QSlider::groove:horizontal {height:5px; background:#ccdad3; border-radius:2px}
-            QSlider::handle:horizontal {background:#176354; width:16px; margin:-6px 0; border-radius:8px}
-            QProgressBar {background:#dfe6df; border:0; border-radius:4px; max-height:8px}
-            QProgressBar::chunk {background:#388672; border-radius:4px}
-        """)
+        self.setObjectName("window")
+        self.setStyleSheet(STYLE)
+        self.setWindowIcon(QIcon(graphic("logo", 48, "white")))
         box = QVBoxLayout(self)
-        box.setContentsMargins(32, 28, 32, 28)
-        box.setSpacing(8)
+        box.setContentsMargins(26, 22, 26, 22)
+        box.setSpacing(18)
+        self.choices = []
 
-        def label(text, style=""):
+        def row(parent, spacing=10):
+            layout = QHBoxLayout()
+            layout.setSpacing(spacing)
+            parent.addLayout(layout)
+            return layout
+
+        def label(parent, text, style="", wrap=False, stretch=0):
             item = QLabel(text)
             item.setTextFormat(Qt.TextFormat.PlainText)
-            item.setWordWrap(True)
+            item.setWordWrap(wrap)
             item.setObjectName(style)
-            box.addWidget(item)
+            parent.addWidget(item, stretch)
             return item
 
-        label("Photo Deduplicator", "heading")
-        label("Keep one copy of each photo and resize to about 1 megapixel.\nYour original files stay untouched.")
-        box.addSpacing(6)
-        self.selection = label("Drop photos or folders here", "drop")
+        def panel(parent, name="panel", stretch=0):
+            widget = QWidget()
+            widget.setObjectName(name)
+            parent.addWidget(widget, stretch)
+            layout = QVBoxLayout(widget)
+            layout.setContentsMargins(20, 17, 20, 17)
+            layout.setSpacing(11)
+            return layout
+
+        def button(parent, title, slot, style="", icon=None):
+            item = QPushButton(title)
+            item.setObjectName(style)
+            if icon:
+                item.setIcon(QIcon(graphic(icon, 18, "white" if style == "add" else "#5749c0")))
+            item.setCursor(Qt.CursorShape.PointingHandCursor)
+            item.clicked.connect(slot)
+            self.choices.append(item)
+            parent.addWidget(item)
+            return item
+
+        header = row(box, 13)
+        header.addWidget(illustration("logo", 44, "white"))
+        title = QVBoxLayout()
+        title.setSpacing(2)
+        header.addLayout(title, 1)
+        label(title, "Photo Deduplicator", "heading")
+        label(title, "Remove duplicates and export resized copies at about 1 MP.", "hint", True)
+        label(header, "●   Runs locally", "badge")
+
+        body = row(box, 18)
+        box.setStretchFactor(body, 1)
+        left = panel(body, "source", 9)
+        self.source = left.parentWidget()
+        self.intro = QWidget()
+        intro = QVBoxLayout(self.intro)
+        intro.setContentsMargins(0, 0, 0, 0)
+        intro.setSpacing(10)
+        intro.addStretch()
+        intro.addWidget(illustration("art", 222))
+        self.selection = label(intro, "Drop photos or folders here", "drop", True)
         self.selection.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.selection.setMinimumHeight(78)
-        row = QHBoxLayout()
-        box.addLayout(row)
-        self.choices = []
-        for title, slot in [("Add photos", self.add_files), ("Add folder", self.add_folder),
-                            ("Clear", self.clear)]:
-            button = QPushButton(title)
-            button.clicked.connect(slot)
-            self.choices.append(button)
-            row.addWidget(button)
-        box.addSpacing(6)
-        label("MATCHING MODE", "section")
-        controls = QHBoxLayout()
-        box.addLayout(controls)
-        self.mode = QComboBox()
-        self.mode.addItems(list(PRESETS))
-        self.mode.setMinimumWidth(158)
-        self.mode.setCurrentText("Balanced")
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(1, 20)
-        self.slider.setAccessibleName("Similarity sensitivity")
-        self.level = QLabel()
-        self.level.setMinimumWidth(60)
-        controls.addWidget(self.mode)
-        controls.addWidget(QLabel("Sensitivity"))
-        controls.addWidget(self.slider, 1)
-        controls.addWidget(self.level)
-        self.choices.extend([self.mode, self.slider])
-        self.help = label("")
-        self.mode.currentTextChanged.connect(self.preset)
-        self.slider.valueChanged.connect(lambda value: self.level.setText(f"{value} / 20"))
-        self.preset("Balanced")
-        face_row = QHBoxLayout()
-        box.addLayout(face_row)
-        face_row.addWidget(QLabel("Face detection"))
-        self.face_mode = QComboBox()
-        for key, title in MODES.items():
-            self.face_mode.addItem(title, key)
-        self.face_mode.setToolTip("YuNet checks visible faces locally. Count faces only keeps all photos eligible.")
-        self.face_mode.setAccessibleName("Face detection")
-        face_row.addWidget(self.face_mode, 1)
-        face_row.addWidget(QLabel("Confidence"))
-        self.confidence = QDoubleSpinBox()
-        self.confidence.setAccessibleName("Minimum face confidence")
-        self.confidence.setRange(.50, 1.00)
-        self.confidence.setSingleStep(.05)
-        self.confidence.setValue(.75)
-        self.confidence.setEnabled(False)
-        self.face_mode.currentIndexChanged.connect(lambda i: self.confidence.setEnabled(i != 0))
-        face_row.addWidget(self.confidence)
-        self.choices.extend([self.face_mode, self.confidence])
-        label("SAVE A NEW FOLDER IN", "section")
-        row = QHBoxLayout()
-        box.addLayout(row)
-        self.location = QLabel(str(self.destination))
-        self.location.setTextFormat(Qt.TextFormat.PlainText)
-        self.location.setWordWrap(True)
-        row.addWidget(self.location, 1)
-        change = QPushButton("Change…")
-        change.clicked.connect(self.change)
-        self.choices.append(change)
-        row.addWidget(change)
-        cache_row = QHBoxLayout()
-        box.addLayout(cache_row)
-        self.cache_label = QLabel()
-        self.cache_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.cache_label.setStyleSheet("font-size:13px; color:#427069")
-        cache_row.addWidget(self.cache_label, 1)
-        choose_cache = QPushButton("Cache location…")
-        choose_cache.clicked.connect(self.change_cache)
-        self.choices.append(choose_cache)
-        cache_row.addWidget(choose_cache)
-        clear_cache = QPushButton("Clear cache")
-        clear_cache.clicked.connect(self.clear_cache)
-        self.choices.append(clear_cache)
-        cache_row.addWidget(clear_cache)
-        self.refresh_cache()
-        box.addStretch()
-        self.status = label("JPEG, HEIC, PNG, WebP, TIFF, BMP and AVIF")
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
-        self.progress.setValue(0)
-        box.addWidget(self.progress)
+        self.selection.setMaximumHeight(58)
+        self.formats = label(intro, "JPEG, HEIC, PNG, WebP, TIFF, BMP and AVIF", "hint", True)
+        self.formats.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        left.addWidget(self.intro, 1)
+
         self.log_box = QWidget()
         log_layout = QVBoxLayout(self.log_box)
         log_layout.setContentsMargins(0, 0, 0, 0)
-        self.log_title = QLabel("ACTIVITY LOG")
-        self.log_title.setObjectName("section")
-        heading = QHBoxLayout()
-        heading.addWidget(self.log_title)
-        heading.addStretch()
-        self.cpu_label = QLabel()
-        self.cpu_label.setStyleSheet("font-size:13px; color:#427069")
-        self.cpu_label.setToolTip("CPU time used by the whole app over the last half second. "
-                                  "One core equals one fully busy logical CPU.")
-        heading.addWidget(self.cpu_label)
-        log_layout.addLayout(heading)
+        heading = row(log_layout)
+        self.log_title = label(heading, "Activity", "title", stretch=1)
+        self.cpu_label = label(heading, "", "cpu")
+        self.cpu_label.setToolTip("CPU time used over the last half second. One core equals one fully busy logical CPU.")
         self.cpu_timer = QTimer(self)
         self.cpu_timer.setInterval(500)
         self.cpu_timer.timeout.connect(self.refresh_cpu)
@@ -229,22 +174,129 @@ class Window(QWidget):
         self.activity.setReadOnly(True)
         self.activity.setAccessibleName("Activity log")
         self.activity.setMaximumBlockCount(500)
-        self.activity.setMinimumHeight(88)
-        self.activity.setMaximumHeight(165)
-        self.activity.setStyleSheet("background:white; border:1px solid #c1d1cb;"
-                                    "border-radius:8px; padding:5px; font-size:13px")
         log_layout.addWidget(self.activity)
         self.log_box.hide()
-        box.addWidget(self.log_box, 1)
+        left.addWidget(self.log_box, 1)
+        inputs = row(left)
+        inputs.addStretch()
+        button(inputs, "Add photos", self.add_files, "add", "photos")
+        button(inputs, "Add folder", self.add_folder, "", "folder")
+        inputs.addStretch()
+        links = row(left)
+        links.addStretch()
+        self.toggle = button(links, "Show selection", self.toggle_log, "link")
+        self.toggle.hide()
+        self.choices.remove(self.toggle)
+        self.reset = button(links, "Clear selection", self.clear, "link")
+        links.addStretch()
+        self.reset.hide()
+        self.spacer = QWidget()
+        self.spacer.setFixedHeight(85)
+        left.addWidget(self.spacer)
+
+        right = QVBoxLayout()
+        right.setSpacing(14)
+        body.addLayout(right, 11)
+        options = panel(right, stretch=1)
+        heading = row(options)
+        heading.addWidget(illustration("settings", 20))
+        label(heading, "Analysis settings", "title", stretch=1)
+        controls = row(options)
+        label(controls, "Matching mode", stretch=1)
+        self.mode = QComboBox()
+        self.mode.setAccessibleName("Matching mode")
+        self.mode.addItems(list(PRESETS))
+        self.mode.setCurrentText("Balanced")
+        self.mode.setMinimumWidth(186)
+        controls.addWidget(self.mode)
+        sensitivity = row(options)
+        label(sensitivity, "Sensitivity")
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(1, 20)
+        self.slider.setAccessibleName("Similarity sensitivity")
+        sensitivity.addWidget(self.slider, 1)
+        self.level = label(sensitivity, "", "value")
+        self.level.setFixedHeight(26)
+        self.help = label(options, "", "hint", True)
+        self.choices.extend([self.mode, self.slider])
+        self.mode.currentTextChanged.connect(self.preset)
+        self.slider.valueChanged.connect(lambda value: self.level.setText(f"{value} / 20"))
+        self.preset("Balanced")
+        line = QWidget()
+        line.setObjectName("line")
+        line.setFixedHeight(1)
+        options.addWidget(line)
+        face_row = row(options)
+        label(face_row, "Face detection", stretch=1)
+        self.face_mode = QComboBox()
+        self.face_mode.setMinimumWidth(186)
+        for key, text in MODES.items():
+            self.face_mode.addItem(text, key)
+        self.face_mode.setToolTip("YuNet checks visible faces locally. Count faces only keeps all photos eligible.")
+        self.face_mode.setAccessibleName("Face detection")
+        face_row.addWidget(self.face_mode)
+        confidence = row(options)
+        label(confidence, "Minimum confidence", stretch=1)
+        self.confidence = QDoubleSpinBox()
+        self.confidence.setAccessibleName("Minimum face confidence")
+        self.confidence.setToolTip("Higher scores reduce false positives but may miss more faces.")
+        self.confidence.setRange(.50, 1.00)
+        self.confidence.setSingleStep(.05)
+        self.confidence.setValue(.75)
+        self.confidence.setEnabled(False)
+        self.face_mode.currentIndexChanged.connect(lambda i: self.confidence.setEnabled(i != 0))
+        confidence.addWidget(self.confidence)
+        self.choices.extend([self.face_mode, self.confidence])
+
+        storage = panel(right)
+        heading = row(storage)
+        heading.addWidget(illustration("folder", 20))
+        label(heading, "Output folder", "title", stretch=1)
+        button(heading, "Change…", self.change, "link")
+        self.location = label(storage, "", "hint", True)
+        self.location.setMaximumHeight(38)
+        self.show_location()
+        self.cache_label = label(storage, "", "hint", True)
+        cache = row(storage)
+        button(cache, "Cache location…", self.change_cache, "link")
+        button(cache, "Clear cache", self.clear_cache, "link")
+        cache.addStretch()
+        self.refresh_cache()
+
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setValue(0)
+        box.addWidget(self.progress)
+        footer = row(box)
+        footer.addWidget(illustration("shield", 20))
+        self.status = label(footer, "Your original files stay untouched.", "hint", True, 1)
         self.open_folder = QPushButton("Show output folder")
         self.open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output))))
         self.open_folder.hide()
-        box.addWidget(self.open_folder)
+        footer.addWidget(self.open_folder)
         self.action = QPushButton("Deduplicate and resize")
         self.action.setObjectName("main")
+        self.action.setCursor(Qt.CursorShape.PointingHandCursor)
         self.action.setEnabled(False)
         self.action.clicked.connect(self.start_or_stop)
-        box.addWidget(self.action)
+        footer.addWidget(self.action)
+
+    def toggle_log(self):
+        show = self.log_box.isHidden()
+        if show:
+            self.intro.hide()
+            self.spacer.hide()
+            self.log_box.show()
+        else:
+            self.log_box.hide()
+            self.intro.show()
+            self.spacer.show()
+        self.toggle.setText("Show selection" if show else "Show activity")
+
+    def show_location(self):
+        path = str(self.destination)
+        self.location.setToolTip(path)
+        self.location.setText(self.location.fontMetrics().elidedText(path, Qt.TextElideMode.ElideMiddle, 320))
 
     def preset(self, mode):
         self.slider.setEnabled(mode != "Exact")
@@ -254,7 +306,7 @@ class Window(QWidget):
         else:
             self.slider.setValue(PRESETS[mode])
             self.level.setText(f"{self.slider.value()} / 20")
-            self.help.setText("Higher sensitivity finds more potential matches for side-by-side review.")
+            self.help.setText("Higher sensitivity finds more matches to review.")
 
     def refresh_cpu(self):
         self.cpu_label.setText(f"CPU use  ·  {self.cpu_meter.sample():.1f} of {self.available} cores")
@@ -289,10 +341,16 @@ class Window(QWidget):
         self.selection.setText(self.files[0].name if n == 1 else
                                f"{n} items selected" if n else "Drop photos or folders here")
         self.selection.setToolTip("\n".join(map(str, self.files[:20])))
+        self.log_box.hide()
+        self.intro.show()
+        self.spacer.show()
+        self.toggle.hide()
+        self.reset.setVisible(bool(n))
+        self.formats.setText("Subfolders included" if n else "JPEG, HEIC, PNG, WebP, TIFF, BMP and AVIF")
         self.action.setEnabled(bool(n))
         self.open_folder.hide()
         self.progress.setValue(0)
-        self.status.setText("Includes subfolders. Smaller photos keep their dimensions.")
+        self.status.setText("Smaller photos keep their dimensions." if n else "Your original files stay untouched.")
 
     def clear(self):
         self.log_box.hide()
@@ -301,9 +359,15 @@ class Window(QWidget):
 
     def dragEnterEvent(self, event):
         if self.job is None and event.mimeData().hasUrls():
+            flag(self.source, "active", True)
             event.acceptProposedAction()
 
+    def dragLeaveEvent(self, event):
+        flag(self.source, "active", False)
+        event.accept()
+
     def dropEvent(self, event):
+        flag(self.source, "active", False)
         if self.job is None:
             self.add([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
             event.acceptProposedAction()
@@ -324,7 +388,7 @@ class Window(QWidget):
         if path:
             self.destination = Path(path)
             self.settings.setValue("lastDestination", str(self.destination))
-            self.location.setText(path)
+            self.show_location()
             self.open_folder.hide()
 
     def refresh_cache(self):
@@ -385,7 +449,9 @@ class Window(QWidget):
         self.cpu_meter = CpuMeter()
         self.cpu_label.setText(f"{self.available} logical CPUs available")
         self.cpu_timer.start()
-        self.log_box.show()
+        self.toggle.show()
+        if self.log_box.isHidden():
+            self.toggle_log()
         self.job.activity.connect(self.activity.appendPlainText)
         self.job.grouping.connect(self.grouping)
         self.job.scanning.connect(self.scanning)
