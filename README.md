@@ -45,7 +45,10 @@ Each run creates a new dated folder. **Show output folder** opens it in Finder.
   duplicate with matching pixels. Other EXIF fields, such as GPS, are omitted.
 - Reads JPEG, PNG, HEIC/HEIF, WebP, BMP, AVIF and TIFF. Animated and
   multi-frame files are skipped and reported. RAW and video are unsupported.
-- **Stop** finishes the current file. Saved copies stay available.
+- Up to four photos are processed concurrently during analysis and export.
+  The app merges matches and writes files in source order so the result
+  stays consistent. **Stop** stops scheduling work and waits for active
+  tasks. Saved copies stay available.
   The output report.json lists original paths, copies, duplicates and errors.
   Leave the report on your Mac when transferring photos to a tablet.
 
@@ -65,3 +68,6 @@ For unattended exact-only export, provide one or more files or directories and a
 .venv/bin/python photos.py ~/Pictures/Trip ~/Pictures/Other -o ~/Pictures/Exports
 .venv/bin/python -m unittest -v
 ```
+
+The command-line exporter accepts `--workers 1` through `--workers 4`.
+Use one worker for serial processing on memory-constrained machines.

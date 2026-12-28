@@ -5,7 +5,8 @@ import json
 import math
 import os
 import tempfile
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -77,9 +78,7 @@ def capture_metadata(image):
 
 
 def save_photo(image, folder, stem, profile, metadata):
-    size = target_size(*image.size)
-    if size != image.size:
-        image = image.resize(size, Image.Resampling.LANCZOS)
+    size = image.size
     transparent = image.mode == "RGBA"
     suffix = ".png" if transparent else ".jpg"
     # Exclusive creation also handles case-insensitive volumes and equal basenames.
@@ -119,33 +118,95 @@ def decode(path):
         return image, profile, metadata
 
 
-def analyze(sources, limit, progress, cancelled):
+def ordered_work(paths, operation, cancelled, workers=None):
+    """Run at most one outstanding task per worker, yielding in source order."""
+    if not paths or cancelled():
+        return
+    if workers is None:
+        workers = min(4, os.cpu_count() or 1)
+    workers = min(workers, len(paths))
+    if workers < 1:
+        raise ValueError("Worker count must be positive")
+
+    def attempt(path):
+        try:
+            return operation(path), None
+        except Exception as error:
+            # Do not keep tracebacks holding full-size images in the queue.
+            return None, str(error)
+
+    if workers == 1:
+        for path in paths:
+            if cancelled():
+                break
+            yield path, *attempt(path)
+        return
+
+    queue = deque()
+    remaining = iter(paths)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="photos") as pool:
+        def submit_next():
+            path = next(remaining, None)
+            if path is not None:
+                queue.append((path, pool.submit(attempt, path)))
+
+        try:
+            for _ in range(workers):
+                submit_next()
+            while queue and not cancelled():
+                path, future = queue.popleft()
+                result = future.result()
+                if cancelled():
+                    break
+                submit_next()
+                yield path, *result
+        finally:
+            for _, future in queue:
+                future.cancel()
+
+
+def analyze_photo(path):
+    image, profile, _ = decode(path)
+    try:
+        return fingerprint(image, profile), describe(path, image)
+    finally:
+        image.close()
+
+
+def analyze(sources, limit, progress, cancelled, *, workers=None):
     files, errors = collect(sources, cancelled)
     unique = {}
-    for i, path in enumerate(files):
-        if cancelled():
-            return [], [], []
+    tasks = ordered_work(files, analyze_photo, cancelled, workers)
+    for i, (path, result, error) in enumerate(tasks):
         progress(i, len(files), path.name)
-        try:
-            image, profile, _ = decode(path)
-            key = fingerprint(image, profile)
-            if key in unique:
-                unique[key].copies.append(path)
-            else:
-                unique[key] = describe(path, image)
-            del image
-        except Exception as error:
-            errors.append(dict(source=str(path), status="error", detail=str(error)))
+        if error is not None:
+            errors.append(dict(source=str(path), status="error", detail=error))
+            continue
+        key, candidate = result
+        if key in unique:
+            unique[key].copies.append(path)
+        else:
+            unique[key] = candidate
+    if cancelled():
+        return [], [], []
     progress(len(files), len(files), "Grouping similar images…")
     candidates = list(unique.values())
     paths = sorted(p for item in candidates for p in [item.path, *item.copies])
     return paths, errors, group_matches(candidates, limit, cancelled)
 
 
-def process(path, folder, seen):
+def prepare_export(path):
     image, profile, metadata = decode(path)
-    alpha = image.mode == "RGBA"
     key = fingerprint(image, profile)
+    size = target_size(*image.size)
+    if size != image.size:
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    return key, image, profile, metadata
+
+
+def process(path, folder, seen, prepared):
+    key, image, profile, metadata = prepared
+    alpha = image.mode == "RGBA"
     if key in seen:
         kept = seen[key]
         # Prefer the copy carrying the capture date if only one has it.
@@ -155,8 +216,7 @@ def process(path, folder, seen):
             temp = Path(stream.name)
             try:
                 with stream:
-                    resized = image.resize(tuple(kept["size"]), Image.Resampling.LANCZOS)
-                    resized.save(stream, format="PNG" if alpha else "JPEG",
+                    image.save(stream, format="PNG" if alpha else "JPEG",
                                  quality=92, icc_profile=profile, exif=metadata)
                 temp.replace(output)
             finally:
@@ -171,7 +231,7 @@ def process(path, folder, seen):
 
 
 def run(sources, destination, progress=lambda *args: None, cancelled=lambda: False,
-        *, scan=None, skipped=None, settings=None):
+        *, scan=None, skipped=None, settings=None, workers=None):
     files, records = collect(sources, cancelled) if scan is None else scan
     records = list(records)
     skipped = skipped or {}
@@ -188,15 +248,21 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
     seen = {}
     counts = Counter(item["status"] for item in records)
     remaining = len(files)
-    for i, path in enumerate(files):
-        if cancelled():
-            break
+
+    def prepare(path):
+        return None if path in skipped else prepare_export(path)
+
+    # Only the coordinator writes files and changes the duplicate index.
+    tasks = ordered_work(files, prepare, cancelled, workers)
+    for i, (path, prepared, error) in enumerate(tasks):
         progress(i, len(files), path.name, counts.copy())
         try:
-            if path in skipped:
+            if error is not None:
+                record = dict(status="error", detail=error)
+            elif path in skipped:
                 record = dict(status="similar", kept_source=str(skipped[path]))
             else:
-                record = process(path, folder, seen)
+                record = process(path, folder, seen, prepared)
         except Exception as error:
             record = dict(status="error", detail=str(error))
         record["source"] = str(path)
@@ -213,8 +279,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="+", type=Path)
     parser.add_argument("-o", "--output", required=True, type=Path)
+    parser.add_argument("--workers", type=int, choices=range(1, 5),
+                        help="Parallel photo workers (default: up to four)")
     args = parser.parse_args()
-    folder, counts = run(args.sources, args.output)
+    folder, counts = run(args.sources, args.output, workers=args.workers)
     print(folder)
     print(dict(counts))
     raise SystemExit(1 if counts["error"] else 0)

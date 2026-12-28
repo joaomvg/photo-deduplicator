@@ -231,7 +231,7 @@ class Window(QWidget):
         if self.job is not None:
             self.job.requestInterruption()
             self.action.setEnabled(False)
-            self.status.setText("Stopping after the current photo…")
+            self.status.setText("Stopping after active tasks finish…")
             return
         self.open_folder.hide()
         for button in self.choices:
