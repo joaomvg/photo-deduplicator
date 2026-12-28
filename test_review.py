@@ -56,6 +56,37 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(len(review.choices[1]), 2)
         review.reject()
 
+    def test_export_recommendations_without_loading_remaining_groups(self):
+        _, _, groups = analyze([self.root], 10, lambda *args: None, lambda: False)
+        review = Review(groups * 100, self.window)
+        review.show()
+        self.wait(lambda: review.loading == 0)
+        review.recommended.click()
+        self.assertEqual(review.result(), Review.DialogCode.Accepted)
+        self.assertEqual(review.page, 0)
+        self.assertEqual(review.choices, [{groups[0][0].path}] * 100)
+
+    def test_bulk_export_keeps_changes_and_fills_empty_later_group(self):
+        _, _, groups = analyze([self.root], 10, lambda *args: None, lambda: False)
+        review = Review(groups * 4, self.window)
+        review.show()
+        self.wait(lambda: review.loading == 0)
+        review.all.click()
+        review.forward.click()
+        self.wait(lambda: review.loading == 0)
+        first, second = [photo.path for photo in groups[0]]
+        review.items[first][1].click()
+        self.assertFalse(review.recommended.isEnabled())
+        review.items[second][1].click()
+        review.forward.click()
+        self.wait(lambda: review.loading == 0)
+        review.items[first][1].click()
+        review.back.click()
+        self.wait(lambda: review.loading == 0)
+        review.recommended.click()
+        self.assertEqual(review.result(), Review.DialogCode.Accepted)
+        self.assertEqual(review.choices, [{first, second}, {second}, {first}, {first}])
+
     def test_cancel_before_export(self):
         def cancel():
             dialog = self.app.activeModalWidget()

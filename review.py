@@ -47,8 +47,19 @@ class Review(QDialog):
         layout.setSpacing(12)
         self.title = QLabel()
         self.title.setObjectName("heading")
-        layout.addWidget(self.title)
-        layout.addWidget(QLabel("Check every version to export. The recommendation weighs resolution and sharpness."))
+        header = QHBoxLayout()
+        layout.addLayout(header)
+        header.addWidget(self.title, 1)
+        self.recommended = QPushButton("Export with recommendations")
+        self.recommended.setObjectName("add")
+        self.recommended.setAutoDefault(False)
+        self.recommended.setToolTip("Start export now. Keep your choices and use the recommended photo for every other group.")
+        self.recommended.clicked.connect(self.export_recommended)
+        header.addWidget(self.recommended)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setObjectName("hint")
+        layout.addWidget(self.hint)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -78,6 +89,10 @@ class Review(QDialog):
         self.loading = len(self.groups[page])
         group = self.groups[page]
         self.title.setText(f"Similar photos   ·   Group {page+1} of {len(self.groups)}")
+        more = page + 1 < len(self.groups)
+        self.recommended.setVisible(more)
+        self.hint.setText("Export now to keep your selections and use one recommended photo per remaining group."
+                          if more else "Select each version to keep. Recommendations use resolution and sharpness.")
         self.back.setEnabled(page > 0)
         self.forward.setText("Export selection" if page == len(self.groups)-1 else "Next group")
         content = QWidget()
@@ -138,7 +153,16 @@ class Review(QDialog):
             flag(check.parentWidget(), "selected", check.isChecked())
         self.choices[self.page] = selected
         self.count.setText(f"  {len(selected)} selected" if selected else "  Select at least one")
-        self.forward.setEnabled(bool(selected) and self.loading == 0)
+        ready = bool(selected) and self.loading == 0
+        self.forward.setEnabled(ready)
+        self.recommended.setEnabled(ready)
+
+    def export_recommended(self):
+        # Unvisited groups already have a default. Back can leave a later group empty.
+        for index in range(self.page + 1, len(self.groups)):
+            if not self.choices[index]:
+                self.choices[index] = {self.groups[index][0].path}
+        self.accept()
 
     def keep_all(self):
         for _, check in self.items.values():

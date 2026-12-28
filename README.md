@@ -62,7 +62,12 @@ can suggest unrelated pictures with similar layouts.
 
 The desktop app shows possible matches side by side before exporting.
 It preselects one version per group based on pixel count and edge sharpness.
-Check all the versions you want, or select **Keep all in group**. Use **Back**
+Choose **Export with recommendations** on the first group to export all
+recommendations immediately. You can also use it partway through review.
+It preserves your selections and uses the recommended photo for each
+unreviewed or empty later group.
+
+For manual review, check the versions you want, or select **Keep all in group**. Use **Back**
 to revise a choice, then **Export selection** on the last group. **Cancel export**
 leaves the destination untouched. If there are no similar groups the export
 starts automatically. Exact copies are always collapsed into one.
