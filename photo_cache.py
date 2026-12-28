@@ -1,6 +1,7 @@
 """Private, resumable working store. Only staged files are eligible for cleanup."""
 import errno
-import fcntl
+import portalocker
+import sys
 import hashlib
 import io
 import json
@@ -17,7 +18,12 @@ from PIL import Image
 from similarity import Candidate, describe
 
 CACHE_DIR = ".photo-deduplicator-v1"
-DEFAULT_PARENT = Path.home() / "Library" / "Caches" / "Photo Deduplicator"
+if sys.platform == "darwin":
+    DEFAULT_PARENT = Path.home() / "Library" / "Caches" / "Photo Deduplicator"
+elif os.name == "nt":
+    DEFAULT_PARENT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Photo Deduplicator"
+else:
+    DEFAULT_PARENT = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "photo-deduplicator"
 
 
 class CacheFull(RuntimeError):
@@ -60,6 +66,9 @@ CREATE TABLE IF NOT EXISTS photos (
     colors BLOB, sharpness REAL, dated INTEGER, suffix TEXT,
     checksum TEXT, previous TEXT, preview BLOB
 );
+CREATE TABLE IF NOT EXISTS face_results (
+    fingerprint BLOB, detector TEXT, scores TEXT, PRIMARY KEY (fingerprint, detector)
+);
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS saved (
     job TEXT, source TEXT, filename TEXT, checksum TEXT,
@@ -81,8 +90,8 @@ def open_cache(parent):
     root.mkdir(mode=0o700, exist_ok=True)
     with (root / "lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            portalocker.lock(lock, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        except portalocker.exceptions.LockException:
             raise RuntimeError("This cache is in use by another export.") from None
         db = sqlite3.connect(root / "index.sqlite3", check_same_thread=False)
         try:
@@ -112,6 +121,18 @@ class PhotoCache:
         with self.lock:
             row = self.db.execute("SELECT preview FROM photos WHERE source=?", (str(path),)).fetchone()
         return io.BytesIO(row[0])
+
+    def face_scores(self, path, fingerprint, detector, detect):
+        with self.lock:
+            row = self.db.execute("SELECT scores FROM face_results WHERE fingerprint=? AND detector=?",
+                                  (fingerprint, detector)).fetchone()
+        if row is not None:
+            return json.loads(row[0]), True
+        scores = detect(self.preview(path).getvalue())
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO face_results VALUES (?,?,?)",
+                            (fingerprint, detector, json.dumps(scores)))
+        return scores, False
 
     def index(self, path, prepare):
         stamp = version(path)
@@ -270,6 +291,7 @@ class PhotoCache:
             if re.fullmatch(r"stage-[0-9a-f]{64}\.blob", item.name):
                 item.unlink(missing_ok=True)
         with self.db:
+            self.db.execute("DELETE FROM face_results")
             self.db.execute("DELETE FROM photos")
             self.db.execute("DELETE FROM saved")
             self.db.execute("DELETE FROM jobs")

@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
+from faces import FaceScan, MODES, VERSION
 from similarity import group_matches
 from photo_cache import DEFAULT_PARENT, CACHE_DIR, CacheFull, open_cache
 from activity import activity_log, CpuMeter, cpu_count
@@ -178,11 +179,11 @@ def scan_files(sources, cancelled, log):
 
 
 def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: None,
-            grouping=None, cache=None):
+            grouping=None, cache=None, faces=None):
     if cache is None:
         with tempfile.TemporaryDirectory() as temp, open_cache(temp) as scratch:
             return analyze(sources, limit, progress, cancelled, workers=workers, log=log,
-                           grouping=grouping, cache=scratch)
+                           grouping=grouping, cache=scratch, faces=faces)
     files, errors = scan_files(sources, cancelled, log)
     if cancelled():
         return [], [], []
@@ -192,7 +193,12 @@ def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: 
     reused = 0
 
     def index(path):
-        return cache.index(path, prepare_photo)
+        row, hit = cache.index(path, prepare_photo)
+        scores, cached = cache.face_scores(path, row["fingerprint"], VERSION, faces.detect) if faces else (None, False)
+        return row, hit, scores, cached
+
+    if faces:
+        log(f"Local YuNet face detection — {MODES[faces.mode]} at {faces.confidence:.2f}")
 
     tasks = measured_work("Analysis", files, index, cancelled, workers, log)
     for i, (path, result, error) in enumerate(tasks):
@@ -202,9 +208,14 @@ def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: 
             stage = "Analysis" if limit else "Export"
             log(f"{stage} error — {path.name} — {error}")
             continue
-        row, hit = result
+        row, hit, scores, cached = result
         reused += hit
         paths.append(path)
+        if faces:
+            count = faces.record(path, scores)
+            log(f"{path.name} — {count} faces detected" + (" (cached)" if cached else ""))
+            if path in faces.filtered:
+                continue
         key = row["fingerprint"]
         if key in unique:
             unique[key].copies.append(path)
@@ -219,6 +230,8 @@ def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: 
         log("Stopped. Completed analysis is saved in the cache.")
         return [], [], []
     log(f"Indexed {len(paths)} files — {reused} reused, {len(paths)-reused} newly cached")
+    if faces:
+        log(f"Face detection complete — {len(faces.filtered)} of {len(paths)} photos filtered out")
     if not limit:
         return paths, errors, []
     log(f"Grouping {len(unique)} unique photos by visual similarity")
@@ -247,6 +260,8 @@ def outcome(path, record):
     status = record["status"]
     if status == "error":
         return f"Export error — {path.name} — {record['detail']}"
+    if status == "filtered":
+        return f"Skipped by face filter — {path.name}"
     if status == "similar":
         return f"Skipped after review — {path.name} (selected {Path(record['kept_source']).name})"
     if status == "duplicate":
@@ -260,25 +275,29 @@ def outcome(path, record):
 
 
 def run(sources, destination, progress=lambda *args: None, cancelled=lambda: False,
-        *, scan=None, skipped=None, settings=None, workers=None, log=lambda _: None, cache=None):
+        *, scan=None, skipped=None, settings=None, workers=None, log=lambda _: None, cache=None, faces=None):
     if cache is None:
         # Keep standalone library calls self-contained. Desktop and CLI pass a durable cache.
         with tempfile.TemporaryDirectory() as temp, open_cache(temp) as scratch:
             selected = sources if scan is None else scan[0]
             paths, errors, _ = analyze(selected, 0, lambda *_: None, cancelled,
-                                       workers=workers, log=log, cache=scratch)
+                                       workers=workers, log=log, cache=scratch, faces=faces)
             if scan is not None:
                 errors.extend(scan[1])
             return run([], destination, progress, cancelled, scan=(paths, errors),
-                       skipped=skipped, settings=settings, workers=workers, log=log, cache=scratch)
+                       skipped=skipped, settings=settings, workers=workers, log=log, cache=scratch, faces=faces)
     if scan is None:
         paths, errors, _ = analyze(sources, 0, lambda *_: None, cancelled,
-                                   workers=workers, log=log, cache=cache)
+                                   workers=workers, log=log, cache=cache, faces=faces)
         scan = paths, errors
     files, errors = scan
     records = list(errors)
     skipped = skipped or {}
-    settings = settings or {"mode": "Exact"}
+    settings = dict(settings or {"mode": "Exact"})
+    if faces:
+        settings.update(faces=faces.mode, confidence=faces.confidence, detector=VERSION)
+        if any(path not in faces.results for path in files):
+            raise ValueError("Run face analysis before exporting this selection.")
     if cancelled():
         log("Cancelled before export. Completed analysis is saved.")
         return None, Counter()
@@ -295,7 +314,7 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
     # Among pixel-identical files prefer the one containing an original EXIF date.
     preferred = {}
     for path in files:
-        if path not in skipped:
+        if path not in skipped and not (faces and path in faces.filtered):
             row = cache.get(path)
             key = row["fingerprint"]
             if key not in preferred or (row["dated"] and not preferred[key][1]):
@@ -308,7 +327,9 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
             break
         progress(i, len(files), path.name, counts.copy())
         try:
-            if path in skipped:
+            if faces and path in faces.filtered:
+                record = dict(status="filtered")
+            elif path in skipped:
                 record = dict(status="similar", kept_source=str(skipped[path]))
             else:
                 row = cache.get(path)
@@ -331,6 +352,8 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
             if isinstance(error, OSError) and error.errno == errno.ENOSPC:
                 raise CacheFull("Output drive full. Free space and rerun to resume.") from error
             record = dict(status="error", detail=str(error))
+        if faces:
+            record.update(faces.results[path])
         record["source"] = str(path)
         records.append(record)
         remaining -= 1
@@ -353,8 +376,9 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
     else:
         log("Export checkpoint saved. Repeat the same selection and settings to resume.")
     state = f"Stopped with {remaining} remaining" if remaining else "Complete"
+    filtered = f", filtered: {counts['filtered']}" if faces else ""
     log(f"{state} — saved: {counts['exported']}, exact duplicates: {counts['duplicate']}, "
-        f"skipped after review: {counts['similar']}, errors: {counts['error']}")
+        f"skipped after review: {counts['similar']}{filtered}, errors: {counts['error']}")
     return folder, counts
 
 
@@ -365,10 +389,15 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, choices=range(1, 5),
                         help="Parallel photo workers (default: up to four)")
     parser.add_argument("--cache", type=Path, help="Existing folder for checkpoints and resized copies")
+    parser.add_argument("--faces", choices=MODES, default="off", help="group requires two or more faces")
+    parser.add_argument("--confidence", type=float, default=.75, help="YuNet threshold (0.50 to 1)")
     args = parser.parse_args()
+    if not .5 <= args.confidence <= 1:
+        parser.error("--confidence must be between 0.50 and 1")
+    faces = FaceScan(args.faces, args.confidence) if args.faces != "off" else None
     if args.cache is None:
         DEFAULT_PARENT.mkdir(parents=True, exist_ok=True)
     with activity_log(lambda line: print(line, flush=True)) as (log, save), open_cache(args.cache or DEFAULT_PARENT) as cache:
-        folder, counts = run(args.sources, args.output, workers=args.workers, log=log, cache=cache)
+        folder, counts = run(args.sources, args.output, workers=args.workers, log=log, cache=cache, faces=faces)
         save(folder)
     raise SystemExit(1 if counts["error"] else 0)

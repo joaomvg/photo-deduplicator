@@ -8,12 +8,13 @@ from PySide6.QtCore import QThread, QTimer, QSettings, Signal, QUrl, QStandardPa
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
                                QPushButton, QProgressBar, QVBoxLayout, QWidget)
-from PySide6.QtWidgets import QMessageBox, QComboBox, QSlider, QDialog, QPlainTextEdit
+from PySide6.QtWidgets import QDoubleSpinBox, QMessageBox, QComboBox, QSlider, QDialog, QPlainTextEdit
 from activity import activity_log, CpuMeter, cpu_count
 from photo_cache import DEFAULT_PARENT, CACHE_DIR, open_cache
 from photos import run, analyze, EXTENSIONS
 from similarity import PRESETS, exclusions
 from review import Review
+from faces import FaceScan, MODES
 
 
 class Export(QThread):
@@ -26,11 +27,12 @@ class Export(QThread):
     scanning = Signal(int, int, str)
     review = Signal(object)
 
-    def __init__(self, sources, destination, mode, limit, cache_parent):
+    def __init__(self, sources, destination, mode, limit, cache_parent, face_mode="off", confidence=.75):
         super().__init__()
         self.sources, self.destination = sources, destination
         self.mode, self.limit = mode, limit
         self.cache_parent = cache_parent
+        self.face_mode, self.confidence = face_mode, confidence
         self.decided = Event()
         self.choices = None
 
@@ -48,11 +50,12 @@ class Export(QThread):
             self.failed.emit(str(error))
 
     def export(self, log, cache):
+        faces = FaceScan(self.face_mode, self.confidence) if self.face_mode != "off" else None
         skipped = {}
         log(f"Starting {self.mode} mode" + (f" — sensitivity {self.limit}/20" if self.limit else ""))
         files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
                                         self.isInterruptionRequested, log=log,
-                                        grouping=self.grouping.emit, cache=cache)
+                                        grouping=self.grouping.emit, cache=cache, faces=faces)
         if groups and not self.isInterruptionRequested():
             log("Waiting for your review before exporting")
             self.review.emit((groups, cache.preview))
@@ -68,7 +71,7 @@ class Export(QThread):
                 log(f"Group {number} — selected {names}")
         return run(self.sources, self.destination, self.update.emit,
                    self.isInterruptionRequested, scan=(files, errors), skipped=skipped, log=log,
-                   settings=dict(mode=self.mode, threshold=self.limit), cache=cache)
+                   settings=dict(mode=self.mode, threshold=self.limit), cache=cache, faces=faces)
 
 
 class Window(QWidget):
@@ -107,7 +110,7 @@ class Window(QWidget):
         """)
         box = QVBoxLayout(self)
         box.setContentsMargins(32, 28, 32, 28)
-        box.setSpacing(12)
+        box.setSpacing(8)
 
         def label(text, style=""):
             item = QLabel(text)
@@ -154,6 +157,25 @@ class Window(QWidget):
         self.mode.currentTextChanged.connect(self.preset)
         self.slider.valueChanged.connect(lambda value: self.level.setText(f"{value} / 20"))
         self.preset("Balanced")
+        face_row = QHBoxLayout()
+        box.addLayout(face_row)
+        face_row.addWidget(QLabel("Face detection"))
+        self.face_mode = QComboBox()
+        for key, title in MODES.items():
+            self.face_mode.addItem(title, key)
+        self.face_mode.setToolTip("YuNet checks visible faces locally. Count faces only keeps all photos eligible.")
+        self.face_mode.setAccessibleName("Face detection")
+        face_row.addWidget(self.face_mode, 1)
+        face_row.addWidget(QLabel("Confidence"))
+        self.confidence = QDoubleSpinBox()
+        self.confidence.setAccessibleName("Minimum face confidence")
+        self.confidence.setRange(.50, 1.00)
+        self.confidence.setSingleStep(.05)
+        self.confidence.setValue(.75)
+        self.confidence.setEnabled(False)
+        self.face_mode.currentIndexChanged.connect(lambda i: self.confidence.setEnabled(i != 0))
+        face_row.addWidget(self.confidence)
+        self.choices.extend([self.face_mode, self.confidence])
         label("SAVE A NEW FOLDER IN", "section")
         row = QHBoxLayout()
         box.addLayout(row)
@@ -312,7 +334,7 @@ class Window(QWidget):
             available = f"{space / 1e9:.1f} GB free"
         except OSError:
             available = "Unavailable"
-        name = "Mac default" if path == DEFAULT_PARENT else path.name or str(path)
+        name = "System default" if path == DEFAULT_PARENT else path.name or str(path)
         self.cache_label.setText(f"Cache  ·  {name[:32]}  ·  {available}")
         self.cache_label.setToolTip(str(path))
 
@@ -356,7 +378,8 @@ class Window(QWidget):
         self.status.setText("Looking for photos…")
         mode = self.mode.currentText()
         self.job = Export(self.files.copy(), self.destination, mode,
-                          0 if mode == "Exact" else self.slider.value(), self.cache_parent)
+                          0 if mode == "Exact" else self.slider.value(), self.cache_parent,
+                          self.face_mode.currentData(), self.confidence.value())
         self.activity.clear()
         self.available = cpu_count()
         self.cpu_meter = CpuMeter()
@@ -392,6 +415,7 @@ class Window(QWidget):
         self.status.setText(("Stopped" if stopped else "Complete") +
                             f"  ·  {counts['exported']} saved  ·  Duplicates: {counts['duplicate']}"
                             f"  ·  Skipped after review: {counts['similar']}  ·  Errors: {counts['error']}" +
+                            (f"  ·  Filtered: {counts['filtered']}" if counts["filtered"] else "") +
                             ("\nSee report.json for details." if counts["error"] else ""))
 
     def failure(self, message):
@@ -407,6 +431,7 @@ class Window(QWidget):
         self.job = None
         for button in self.choices:
             button.setEnabled(True)
+        self.confidence.setEnabled(self.face_mode.currentData() != "off")
         self.slider.setEnabled(self.mode.currentText() != "Exact")
         self.action.setEnabled(True)
         self.action.setText("Deduplicate and resize")

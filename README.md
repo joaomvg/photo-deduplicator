@@ -67,6 +67,31 @@ to revise a choice, then **Export selection** on the last group. **Cancel export
 leaves the destination untouched. If there are no similar groups the export
 starts automatically. Exact copies are always collapsed into one.
 
+## Face detection
+
+Leave **Face detection** off for the original workflow. Try **Count faces only**
+to see counts in the activity log and report.json while keeping all photos
+eligible for deduplication. Choose **At least one face**, **No faces detected**
+or **Two or more faces** to filter before similarity review. Filtered originals
+stay untouched and appear as `filtered` in the report.
+
+The bundled [OpenCV YuNet model](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
+runs locally on previews. See [the model license](models/LICENSE-YuNet).
+It detects visible faces and does not identify individuals. Small, obscured
+or turned faces may be missed, and objects can sometimes trigger detections.
+
+The detector checks previews at 320 and 640 pixels on the long side.
+A candidate needs overlapping boxes in both views (scores of at least 0.50,
+intersection over union of at least 0.30) or a single score of at least 0.90.
+The higher score is compared with **Confidence** (default 0.75). Raising it
+rejects more uncertain detections. Scores are model outputs, not probabilities.
+The local cache stores scores by image fingerprint and detector version so
+changes to the threshold or filter reuse results. **Clear cache** removes them.
+Reports include the candidate scores and the count meeting your threshold.
+
+For command-line use, add `--faces with --confidence 0.75`. Modes are
+`off`, `report`, `with`, `without` and `group` (two or more faces).
+
 ## Activity log
 
 The desktop app shows the latest 500 timestamped messages during each run.
