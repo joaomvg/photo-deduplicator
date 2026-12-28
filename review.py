@@ -11,13 +11,14 @@ class PreviewSignals(QObject):
 
 
 class Preview(QRunnable):
-    def __init__(self, signals, page, path):
+    def __init__(self, signals, page, path, preview):
         super().__init__()
         self.signals, self.page, self.path = signals, page, path
+        self.preview = preview
 
     def run(self):
         try:
-            with Image.open(self.path) as source:
+            with Image.open(self.preview(self.path) if self.preview else self.path) as source:
                 source.draft("RGB", (850, 580))
                 thumb = ImageOps.exif_transpose(source)
                 thumb.thumbnail((820, 500))
@@ -28,9 +29,10 @@ class Preview(QRunnable):
 
 
 class Review(QDialog):
-    def __init__(self, groups, parent):
+    def __init__(self, groups, parent, preview=None):
         super().__init__(parent)
         self.groups = groups
+        self.preview = preview
         self.choices = [{group[0].path} for group in groups]
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
@@ -103,7 +105,7 @@ class Review(QDialog):
             check.toggled.connect(self.sync)
             stack.addWidget(check)
             self.items[photo.path] = (canvas, check)
-            self.pool.start(Preview(self.signals, page, photo.path))
+            self.pool.start(Preview(self.signals, page, photo.path, self.preview))
         self.scroll.setWidget(content)
         self.scroll.verticalScrollBar().setValue(0)
         self.sync()
@@ -141,4 +143,5 @@ class Review(QDialog):
 
     def done(self, result):
         self.pool.clear()
+        self.pool.waitForDone()
         super().done(result)

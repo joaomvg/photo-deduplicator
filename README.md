@@ -3,6 +3,45 @@
 Double-click **Photo Deduplicator.command** on this Mac. Drag local photos
 or folders into the window, or use **Add photos** and **Add folder**.
 Choose the destination with **Change…**, then **Deduplicate and resize**.
+
+## Working with large libraries
+
+Choose **Cache location…** before starting to use an existing local folder
+or an external SSD. The app remembers your choice, shows free disk space,
+and creates a hidden `.photo-deduplicator-v1` directory there. The Mac
+default is `~/Library/Caches/Photo Deduplicator`. Use a local drive with
+file locking. If a selected drive is disconnected, reconnect it or pick
+another folder.
+
+1. Up to four workers analyze and resize photos. Each worker saves its
+   resized copy to disk and commits a SQLite checkpoint with file identity,
+   size, timestamps, fingerprints, quality measurements, and a small preview.
+2. The app compares compact descriptors in memory. Review uses the saved
+   previews. You can stop or cancel without losing completed analysis.
+3. Start again with the same cache and source folders. Unchanged files reuse
+   the index. Changed or new files are analyzed. Grouping and review run
+   again, so check the recommendations before confirming.
+4. Approved copies move into a dated export folder. On another volume,
+   the app copies the bytes instead. After a successful export, it removes
+   temporary resized copies from this selection but retains the index and
+   previews. Later runs can reuse a verified prior export. If a previously
+   skipped file is now selected, or a previous export is missing or changed,
+   the app may regenerate that copy from the original.
+5. For a stopped export, repeat the same sources, destination, matching
+   settings and review choices to resume the partial output folder. Verified
+   completed images are skipped. A changed selection starts a new export.
+
+Budget disk space for resized copies of every input before review, including
+duplicates. An external destination needs room for the export too. The app
+stops on low disk space. Free space and retry with the same cache. **Clear
+cache** discards all checkpoints and previews in the chosen cache after
+confirmation. It does not delete source photos or exports. Changing cache
+location leaves older caches in place. The cache contains private image data
+and can be purged by macOS, so keep your originals.
+
+Memory still scales with file paths, compact descriptors and report entries.
+Representative matching can still take quadratic time on large collections.
+
 ## Choosing a matching mode
 
 | Mode | Sensitivity | Use for |
@@ -48,7 +87,7 @@ log and a summary of the work completed.
 
 ## Output
 
-Each run creates a new dated folder. **Show output folder** opens it in Finder.
+A new export creates a dated folder. **Show output folder** opens it in Finder.
 
 - Runs locally. The source files are never edited or deleted.
 - Scans subfolders, skipping hidden paths, linked files found during traversal
@@ -63,7 +102,7 @@ Each run creates a new dated folder. **Show output folder** opens it in Finder.
   duplicate with matching pixels. Other EXIF fields, such as GPS, are omitted.
 - Reads JPEG, PNG, HEIC/HEIF, WebP, BMP, AVIF and TIFF. Animated and
   multi-frame files are skipped and reported. RAW and video are unsupported.
-- Up to four photos are processed concurrently during analysis and export.
+- Up to four photos are analyzed and resized concurrently.
   The app merges matches and writes files in source order so the result
   stays consistent. **Stop** stops scheduling work and waits for active
   tasks. Saved copies stay available.
@@ -72,7 +111,7 @@ Each run creates a new dated folder. **Show output folder** opens it in Finder.
 
 ## Python
 
-Tested with Python 3.13 on macOS. For a fresh install in this directory:
+Tested on macOS. For a fresh install in this directory:
 
 ```sh
 python3 -m venv .venv
@@ -87,5 +126,6 @@ For unattended exact-only export, provide one or more files or directories and a
 .venv/bin/python -m unittest -v
 ```
 
+Use `--cache /Volumes/YourSSD/Work` to choose an existing cache folder.
 The command-line exporter accepts `--workers 1` through `--workers 4`.
 Use one worker for serial processing on memory-constrained machines.

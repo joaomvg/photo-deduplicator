@@ -25,6 +25,7 @@ class ReviewTest(unittest.TestCase):
         fixtures(self.root)
         self.window = Window()
         self.window.destination = self.root
+        self.window.cache_parent = self.root
         self.window.add([self.root])
         self.window.show()
         self.addCleanup(self.window.close)

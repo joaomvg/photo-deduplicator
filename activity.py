@@ -38,7 +38,10 @@ def activity_log(display):
         def save(folder):
             history.seek(0)
             try:
-                with (folder / "activity.log").open("x", encoding="utf-8") as out:
+                path = folder / "activity.log"
+                if path.exists():
+                    path = folder / f"activity-resume-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
+                with path.open("x", encoding="utf-8") as out:
                     shutil.copyfileobj(history, out)
             except OSError as error:
                 display(f"Could not save activity.log — {error}")

@@ -1,5 +1,7 @@
 """Non-destructive, local photo export. Also usable as a command-line tool."""
 import argparse
+import errno
+import sqlite3
 import hashlib
 import json
 import math
@@ -11,7 +13,8 @@ from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from similarity import describe, group_matches
+from similarity import group_matches
+from photo_cache import DEFAULT_PARENT, CACHE_DIR, CacheFull, open_cache
 from activity import activity_log, CpuMeter, cpu_count
 from pillow_heif import register_heif_opener
 
@@ -44,7 +47,7 @@ def collect(sources, cancelled):
             for parent, dirs, names in os.walk(path, onerror=unreadable):
                 if cancelled():
                     return [], errors
-                if MARKER in names:
+                if MARKER in names or Path(parent).name == CACHE_DIR:
                     dirs.clear()
                     continue
                 dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -76,31 +79,6 @@ def capture_metadata(image):
     result = Image.Exif()
     result[0x8769] = {k: v for k, v in tags.items() if v}
     return result.tobytes()
-
-
-def save_photo(image, folder, stem, profile, metadata):
-    size = image.size
-    transparent = image.mode == "RGBA"
-    suffix = ".png" if transparent else ".jpg"
-    # Exclusive creation also handles case-insensitive volumes and equal basenames.
-    stem = stem[:56]
-    number = 1
-    while True:
-        name = stem if number == 1 else f"{stem} ({number})"
-        path = folder / (name + suffix)
-        try:
-            stream = path.open("xb")
-            break
-        except FileExistsError:
-            number += 1
-    try:
-        with stream:
-            image.save(stream, format="PNG" if transparent else "JPEG",
-                       quality=92, icc_profile=profile, exif=metadata)
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
-    return path.name, size
 
 
 def decode(path):
@@ -136,7 +114,11 @@ def ordered_work(paths, operation, cancelled, workers=None):
     def attempt(path):
         try:
             return operation(path), None
+        except (CacheFull, sqlite3.Error):
+            raise
         except Exception as error:
+            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+                raise CacheFull("Cache drive full. Free space and rerun to resume.") from error
             # Do not keep tracebacks holding full-size images in the queue.
             return None, str(error)
 
@@ -180,12 +162,9 @@ def measured_work(stage, files, operation, cancelled, workers, log):
     log(f"{stage} — average CPU use: {meter.sample():.2f} cores")
 
 
-def analyze_photo(path):
-    image, profile, _ = decode(path)
-    try:
-        return fingerprint(image, profile), describe(path, image)
-    finally:
-        image.close()
+def prepare_photo(path):
+    image, profile, metadata = decode(path)
+    return image, profile, metadata, fingerprint(image, profile), target_size(*image.size)
 
 
 def scan_files(sources, cancelled, log):
@@ -198,29 +177,50 @@ def scan_files(sources, cancelled, log):
     return files, errors
 
 
-def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: None, grouping=None):
+def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: None,
+            grouping=None, cache=None):
+    if cache is None:
+        with tempfile.TemporaryDirectory() as temp, open_cache(temp) as scratch:
+            return analyze(sources, limit, progress, cancelled, workers=workers, log=log,
+                           grouping=grouping, cache=scratch)
     files, errors = scan_files(sources, cancelled, log)
     if cancelled():
         return [], [], []
-    log("Analyzing photos — comparing pixels, color, structure and sharpness")
+    log(f"Analyzing photos and saving resized copies in {cache.root}")
     unique = {}
-    tasks = measured_work("Analysis", files, analyze_photo, cancelled, workers, log)
+    paths = []
+    reused = 0
+
+    def index(path):
+        return cache.index(path, prepare_photo)
+
+    tasks = measured_work("Analysis", files, index, cancelled, workers, log)
     for i, (path, result, error) in enumerate(tasks):
         progress(i, len(files), path.name)
         if error is not None:
             errors.append(dict(source=str(path), status="error", detail=error))
-            log(f"Analysis error — {path.name} — {error}")
+            stage = "Analysis" if limit else "Export"
+            log(f"{stage} error — {path.name} — {error}")
             continue
-        key, candidate = result
+        row, hit = result
+        reused += hit
+        paths.append(path)
+        key = row["fingerprint"]
         if key in unique:
             unique[key].copies.append(path)
             log(f"Exact duplicate — {path.name} matches {unique[key].path.name}")
         else:
+            candidate = cache.candidate(row)
             unique[key] = candidate
             w, h = candidate.size
-            log(f"Analyzed {i+1}/{len(files)} — {path.name} ({w} × {h})")
+            action = "Reused" if hit else "Cached"
+            log(f"{action} {i+1}/{len(files)} — {path.name} ({w} × {h})")
     if cancelled():
+        log("Stopped. Completed analysis is saved in the cache.")
         return [], [], []
+    log(f"Indexed {len(paths)} files — {reused} reused, {len(paths)-reused} newly cached")
+    if not limit:
+        return paths, errors, []
     log(f"Grouping {len(unique)} unique photos by visual similarity")
     if grouping:
         grouping(0, len(unique))
@@ -232,7 +232,6 @@ def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: 
             log(f"Grouping — checked {done} of {total} unique photos")
 
     candidates = list(unique.values())
-    paths = sorted(p for item in candidates for p in [item.path, *item.copies])
     meter = CpuMeter()
     groups = group_matches(candidates, limit, cancelled, group_progress)
     if candidates:
@@ -242,42 +241,6 @@ def analyze(sources, limit, progress, cancelled, *, workers=None, log=lambda _: 
         for number, group in enumerate(groups, 1):
             log(f"Group {number} — {len(group)} versions, recommended {group[0].path.name}")
     return paths, errors, groups
-
-
-def prepare_export(path):
-    image, profile, metadata = decode(path)
-    key = fingerprint(image, profile)
-    original_size = image.size
-    size = target_size(*original_size)
-    if size != original_size:
-        image = image.resize(size, Image.Resampling.LANCZOS)
-    return key, image, profile, metadata, original_size
-
-
-def process(path, folder, seen, prepared):
-    key, image, profile, metadata, original_size = prepared
-    alpha = image.mode == "RGBA"
-    if key in seen:
-        kept = seen[key]
-        # Prefer the copy carrying the capture date if only one has it.
-        if metadata and not kept["dated"]:
-            output = folder / kept["output"]
-            stream = tempfile.NamedTemporaryFile(dir=folder, delete=False)
-            temp = Path(stream.name)
-            try:
-                with stream:
-                    image.save(stream, format="PNG" if alpha else "JPEG",
-                                 quality=92, icc_profile=profile, exif=metadata)
-                temp.replace(output)
-            finally:
-                temp.unlink(missing_ok=True)
-            kept["dated"] = True
-            kept["date_source"] = str(path)
-        return dict(status="duplicate", output=kept["output"])
-    name, size = save_photo(image, folder, path.stem, profile, metadata)
-    record = dict(status="exported", output=name, size=size, original_size=original_size, dated=bool(metadata))
-    seen[key] = record
-    return record
 
 
 def outcome(path, record):
@@ -297,45 +260,76 @@ def outcome(path, record):
 
 
 def run(sources, destination, progress=lambda *args: None, cancelled=lambda: False,
-        *, scan=None, skipped=None, settings=None, workers=None, log=lambda _: None):
-    files, records = scan_files(sources, cancelled, log) if scan is None else scan
-    records = list(records)
+        *, scan=None, skipped=None, settings=None, workers=None, log=lambda _: None, cache=None):
+    if cache is None:
+        # Keep standalone library calls self-contained. Desktop and CLI pass a durable cache.
+        with tempfile.TemporaryDirectory() as temp, open_cache(temp) as scratch:
+            selected = sources if scan is None else scan[0]
+            paths, errors, _ = analyze(selected, 0, lambda *_: None, cancelled,
+                                       workers=workers, log=log, cache=scratch)
+            if scan is not None:
+                errors.extend(scan[1])
+            return run([], destination, progress, cancelled, scan=(paths, errors),
+                       skipped=skipped, settings=settings, workers=workers, log=log, cache=scratch)
+    if scan is None:
+        paths, errors, _ = analyze(sources, 0, lambda *_: None, cancelled,
+                                   workers=workers, log=log, cache=cache)
+        scan = paths, errors
+    files, errors = scan
+    records = list(errors)
     skipped = skipped or {}
+    settings = settings or {"mode": "Exact"}
     if cancelled():
-        log("Cancelled before export. No files written.")
+        log("Cancelled before export. Completed analysis is saved.")
         return None, Counter()
     if not files and not records:
         raise ValueError("No supported photos found in this selection.")
     parent = Path(destination).expanduser().resolve()
+    if parent.is_relative_to(cache.root):
+        raise ValueError("Choose an output folder outside the private cache.")
     parent.mkdir(parents=True, exist_ok=True)
     name = datetime.now().strftime("Photos 1MP %Y-%m-%d %H-%M-%S-%f")
-    folder = parent / name
-    folder.mkdir()
-    (folder / MARKER).touch()
-    log(f"Exporting to {folder}")
-    if scan is None:
-        log("Checking exact duplicates and resizing photos")
-    else:
-        log("Resizing selected photos and saving copies")
+    job, folder, resumed = cache.begin(parent, files, skipped, settings, name)
+    log(f"{'Resuming export' if resumed else 'Exporting'} to {folder}")
+    meter = CpuMeter()
+    # Among pixel-identical files prefer the one containing an original EXIF date.
+    preferred = {}
+    for path in files:
+        if path not in skipped:
+            row = cache.get(path)
+            key = row["fingerprint"]
+            if key not in preferred or (row["dated"] and not preferred[key][1]):
+                preferred[key] = (path, row["dated"])
     seen = {}
     counts = Counter(item["status"] for item in records)
     remaining = len(files)
-
-    def prepare(path):
-        return None if path in skipped else prepare_export(path)
-
-    # Only the coordinator writes files and changes the duplicate index.
-    tasks = measured_work("Export", files, prepare, cancelled, workers, log)
-    for i, (path, prepared, error) in enumerate(tasks):
+    for i, path in enumerate(files):
+        if cancelled():
+            break
         progress(i, len(files), path.name, counts.copy())
         try:
-            if error is not None:
-                record = dict(status="error", detail=error)
-            elif path in skipped:
+            if path in skipped:
                 record = dict(status="similar", kept_source=str(skipped[path]))
             else:
-                record = process(path, folder, seen, prepared)
+                row = cache.get(path)
+                key = row["fingerprint"]
+                if key in seen:
+                    record = dict(status="duplicate", output=seen[key])
+                else:
+                    best, dated = preferred[key]
+                    chosen = cache.get(best) if best != path else row
+                    output = cache.publish(job, folder, path, chosen, prepare_photo)
+                    original = (row["width"], row["height"])
+                    record = dict(status="exported", output=output, size=target_size(*original),
+                                  original_size=original, dated=bool(dated))
+                    if best != path:
+                        record["date_source"] = str(best)
+                    seen[key] = output
+        except (CacheFull, sqlite3.Error):
+            raise
         except Exception as error:
+            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+                raise CacheFull("Output drive full. Free space and rerun to resume.") from error
             record = dict(status="error", detail=str(error))
         record["source"] = str(path)
         records.append(record)
@@ -343,8 +337,21 @@ def run(sources, destination, progress=lambda *args: None, cancelled=lambda: Fal
         counts[record["status"]] += 1
         log(outcome(path, record))
     counts["remaining"] = remaining
-    report = dict(counts=counts, photos=records, settings=settings or {"mode": "Exact"})
-    (folder / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    report = dict(counts=counts, photos=records, settings=settings)
+    with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(report, stream, indent=2, ensure_ascii=False)
+            stream.close()
+            temp.replace(folder / "report.json")
+        finally:
+            temp.unlink(missing_ok=True)
+    log(f"Export — average CPU use: {meter.sample():.2f} cores")
+    if not remaining and counts["error"] == len(errors):
+        cache.finish(job, files)
+        log("Temporary copies cleared. The index and small previews remain for future runs.")
+    else:
+        log("Export checkpoint saved. Repeat the same selection and settings to resume.")
     state = f"Stopped with {remaining} remaining" if remaining else "Complete"
     log(f"{state} — saved: {counts['exported']}, exact duplicates: {counts['duplicate']}, "
         f"skipped after review: {counts['similar']}, errors: {counts['error']}")
@@ -357,8 +364,11 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", required=True, type=Path)
     parser.add_argument("--workers", type=int, choices=range(1, 5),
                         help="Parallel photo workers (default: up to four)")
+    parser.add_argument("--cache", type=Path, help="Existing folder for checkpoints and resized copies")
     args = parser.parse_args()
-    with activity_log(lambda line: print(line, flush=True)) as (log, save):
-        folder, counts = run(args.sources, args.output, workers=args.workers, log=log)
+    if args.cache is None:
+        DEFAULT_PARENT.mkdir(parents=True, exist_ok=True)
+    with activity_log(lambda line: print(line, flush=True)) as (log, save), open_cache(args.cache or DEFAULT_PARENT) as cache:
+        folder, counts = run(args.sources, args.output, workers=args.workers, log=log, cache=cache)
         save(folder)
     raise SystemExit(1 if counts["error"] else 0)

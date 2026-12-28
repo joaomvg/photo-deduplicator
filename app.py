@@ -1,14 +1,16 @@
 """Desktop interface for Photo Deduplicator."""
 import sys
+import shutil
 from threading import Event
 from collections import Counter
 from pathlib import Path
-from PySide6.QtCore import QThread, QTimer, Signal, QUrl, QStandardPaths, Qt
+from PySide6.QtCore import QThread, QTimer, QSettings, Signal, QUrl, QStandardPaths, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
                                QPushButton, QProgressBar, QVBoxLayout, QWidget)
-from PySide6.QtWidgets import QComboBox, QSlider, QDialog, QPlainTextEdit
+from PySide6.QtWidgets import QMessageBox, QComboBox, QSlider, QDialog, QPlainTextEdit
 from activity import activity_log, CpuMeter, cpu_count
+from photo_cache import DEFAULT_PARENT, CACHE_DIR, open_cache
 from photos import run, analyze, EXTENSIONS
 from similarity import PRESETS, exclusions
 from review import Review
@@ -24,48 +26,49 @@ class Export(QThread):
     scanning = Signal(int, int, str)
     review = Signal(object)
 
-    def __init__(self, sources, destination, mode, limit):
+    def __init__(self, sources, destination, mode, limit, cache_parent):
         super().__init__()
         self.sources, self.destination = sources, destination
         self.mode, self.limit = mode, limit
+        self.cache_parent = cache_parent
         self.decided = Event()
         self.choices = None
 
     def run(self):
         try:
             with activity_log(self.activity.emit) as (log, save):
-                folder, counts = self.export(log)
+                if self.cache_parent == DEFAULT_PARENT:
+                    DEFAULT_PARENT.mkdir(parents=True, exist_ok=True)
+                with open_cache(self.cache_parent) as cache:
+                    folder, counts = self.export(log, cache)
                 if folder is not None:
                     save(folder)
                 self.result.emit(folder, counts)
         except Exception as error:
             self.failed.emit(str(error))
 
-    def export(self, log):
-        scan = None
+    def export(self, log, cache):
         skipped = {}
         log(f"Starting {self.mode} mode" + (f" — sensitivity {self.limit}/20" if self.limit else ""))
-        if self.mode != "Exact":
-            files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
-                                            self.isInterruptionRequested, log=log,
-                                            grouping=self.grouping.emit)
-            scan = files, errors
-            if groups and not self.isInterruptionRequested():
-                log("Waiting for your review before exporting")
-                self.review.emit(groups)
-                while not self.decided.wait(.1):
-                    if self.isInterruptionRequested():
-                        break
-                if self.choices is None or self.isInterruptionRequested():
-                    log("Review cancelled. No files written.")
-                    return None, Counter()
-                skipped = exclusions(groups, self.choices)
-                for number, selected in enumerate(self.choices, 1):
-                    names = ", ".join(path.name for path in sorted(selected))
-                    log(f"Group {number} — selected {names}")
+        files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
+                                        self.isInterruptionRequested, log=log,
+                                        grouping=self.grouping.emit, cache=cache)
+        if groups and not self.isInterruptionRequested():
+            log("Waiting for your review before exporting")
+            self.review.emit((groups, cache.preview))
+            while not self.decided.wait(.1):
+                if self.isInterruptionRequested():
+                    break
+            if self.choices is None or self.isInterruptionRequested():
+                log("Review cancelled. Analysis and resized copies are saved for next time.")
+                return None, Counter()
+            skipped = exclusions(groups, self.choices)
+            for number, selected in enumerate(self.choices, 1):
+                names = ", ".join(path.name for path in sorted(selected))
+                log(f"Group {number} — selected {names}")
         return run(self.sources, self.destination, self.update.emit,
-                   self.isInterruptionRequested, scan=scan, skipped=skipped, log=log,
-                   settings=dict(mode=self.mode, threshold=self.limit))
+                   self.isInterruptionRequested, scan=(files, errors), skipped=skipped, log=log,
+                   settings=dict(mode=self.mode, threshold=self.limit), cache=cache)
 
 
 class Window(QWidget):
@@ -73,11 +76,16 @@ class Window(QWidget):
         super().__init__()
         self.setWindowTitle("Photo Deduplicator")
         self.setAcceptDrops(True)
-        self.resize(680, 660)
+        self.resize(720, 745)
+        self.settings = QSettings("Photo Deduplicator", "Photo Deduplicator")
+        self.cache_parent = Path(self.settings.value("cacheParent", str(DEFAULT_PARENT)))
         self.setMinimumWidth(540)
         self.files = []
         self.destination = Path(QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.PicturesLocation) or Path.home())
+        last = self.settings.value("lastDestination", "")
+        if last and Path(last).is_dir():
+            self.destination = Path(last)
         self.job = None
         self.setStyleSheet("""
             QWidget {background:#f5f6f1; color:#1b332f; font-size:15px}
@@ -157,6 +165,21 @@ class Window(QWidget):
         change.clicked.connect(self.change)
         self.choices.append(change)
         row.addWidget(change)
+        cache_row = QHBoxLayout()
+        box.addLayout(cache_row)
+        self.cache_label = QLabel()
+        self.cache_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.cache_label.setStyleSheet("font-size:13px; color:#427069")
+        cache_row.addWidget(self.cache_label, 1)
+        choose_cache = QPushButton("Cache location…")
+        choose_cache.clicked.connect(self.change_cache)
+        self.choices.append(choose_cache)
+        cache_row.addWidget(choose_cache)
+        clear_cache = QPushButton("Clear cache")
+        clear_cache.clicked.connect(self.clear_cache)
+        self.choices.append(clear_cache)
+        cache_row.addWidget(clear_cache)
+        self.refresh_cache()
         box.addStretch()
         self.status = label("JPEG, HEIC, PNG, WebP, TIFF, BMP and AVIF")
         self.progress = QProgressBar()
@@ -224,13 +247,14 @@ class Window(QWidget):
         self.progress.setValue(i + 1)
         self.status.setText(f"Analyzing photos  ·  {min(i+1, total)} of {total}  ·  {name[:42]}")
 
-    def review(self, groups):
+    def review(self, request):
+        groups, preview = request
         job = self.job
         if not job or job.isInterruptionRequested():
             return
         self.status.setText(f"Reviewing similar photos  ·  Groups: {len(groups)}")
         try:
-            dialog = Review(groups, self)
+            dialog = Review(groups, self, preview)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 job.choices = dialog.choices
             dialog.deleteLater()
@@ -277,8 +301,46 @@ class Window(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Choose destination", str(self.destination))
         if path:
             self.destination = Path(path)
+            self.settings.setValue("lastDestination", str(self.destination))
             self.location.setText(path)
             self.open_folder.hide()
+
+    def refresh_cache(self):
+        path = self.cache_parent
+        try:
+            space = shutil.disk_usage(Path.home() if path == DEFAULT_PARENT else path).free
+            available = f"{space / 1e9:.1f} GB free"
+        except OSError:
+            available = "Unavailable"
+        name = "Mac default" if path == DEFAULT_PARENT else path.name or str(path)
+        self.cache_label.setText(f"Cache  ·  {name[:32]}  ·  {available}")
+        self.cache_label.setToolTip(str(path))
+
+    def clear_cache(self):
+        root = self.cache_parent / CACHE_DIR
+        if not root.exists():
+            self.status.setText("No cache found at this location.")
+            return
+        answer = QMessageBox.question(self, "Clear cache?",
+            f"Remove all checkpoints, previews and temporary copies in {root}?\n"
+            "This discards resume progress. Originals and exported photos stay untouched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            try:
+                with open_cache(self.cache_parent) as cache:
+                    cache.clear()
+                self.status.setText("Cache cleared.")
+                self.refresh_cache()
+            except Exception as error:
+                self.failure(str(error))
+
+    def change_cache(self):
+        path = QFileDialog.getExistingDirectory(self, "Choose cache location", str(self.cache_parent))
+        if path:
+            self.cache_parent = Path(path)
+            self.settings.setValue("cacheParent", path)
+            self.refresh_cache()
 
     def start_or_stop(self):
         if self.job is not None:
@@ -294,7 +356,7 @@ class Window(QWidget):
         self.status.setText("Looking for photos…")
         mode = self.mode.currentText()
         self.job = Export(self.files.copy(), self.destination, mode,
-                          0 if mode == "Exact" else self.slider.value())
+                          0 if mode == "Exact" else self.slider.value(), self.cache_parent)
         self.activity.clear()
         self.available = cpu_count()
         self.cpu_meter = CpuMeter()
@@ -325,7 +387,7 @@ class Window(QWidget):
         self.output = folder
         self.open_folder.setVisible(folder is not None)
         if folder is None:
-            self.status.setText("Cancelled. No files were exported.")
+            self.status.setText("Cancelled. No photos exported. Reopen the same selection to reuse analysis.")
             return
         self.status.setText(("Stopped" if stopped else "Complete") +
                             f"  ·  {counts['exported']} saved  ·  Duplicates: {counts['duplicate']}"
@@ -338,6 +400,7 @@ class Window(QWidget):
         self.status.setText(message)
 
     def finished(self):
+        self.refresh_cache()
         self.cpu_timer.stop()
         self.cpu_label.setText(f"{self.available} logical CPUs available")
         self.job.deleteLater()
