@@ -17,6 +17,7 @@ from review import Review
 from theme import STYLE, graphic, illustration, flag
 from PySide6.QtGui import QIcon
 from faces import FaceScan, MODES
+from batches import BatchDialog, load_queue, save_queue, prevent_idle_sleep
 
 
 class Export(QThread):
@@ -28,18 +29,25 @@ class Export(QThread):
     grouping = Signal(int, int)
     scanning = Signal(int, int, str)
     review = Signal(object)
+    batch_started = Signal(int, int, str)
+    queue_done = Signal(str, object, bool)
 
-    def __init__(self, sources, destination, mode, limit, cache_parent, face_mode="off", confidence=.75):
+    def __init__(self, sources, destination, mode, limit, cache_parent, face_mode="off", confidence=.75, queue_store=None):
         super().__init__()
         self.sources, self.destination = sources, destination
         self.mode, self.limit = mode, limit
         self.cache_parent = cache_parent
         self.face_mode, self.confidence = face_mode, confidence
+        self.queue_store = queue_store
         self.decided = Event()
         self.choices = None
 
     def run(self):
         try:
+            if self.queue_store:
+                with prevent_idle_sleep(self.activity.emit):
+                    self.run_queue()
+                return
             with activity_log(self.activity.emit) as (log, save):
                 if self.cache_parent == DEFAULT_PARENT:
                     DEFAULT_PARENT.mkdir(parents=True, exist_ok=True)
@@ -51,6 +59,49 @@ class Export(QThread):
         except Exception as error:
             self.failed.emit(str(error))
 
+    def run_queue(self):
+        settings = QSettings(*self.queue_store)
+        settings.sync()
+        batches = load_queue(settings)
+        pending = [b for b in batches if not b.output]
+        if self.cache_parent == DEFAULT_PARENT:
+            DEFAULT_PARENT.mkdir(parents=True, exist_ok=True)
+        totals = Counter()
+        completed = 0
+        with open_cache(self.cache_parent) as cache:
+            for index, batch in enumerate(pending, 1):
+                if self.isInterruptionRequested():
+                    break
+                self.sources = list(map(Path, batch.sources))
+                self.batch_started.emit(index, len(pending), batch.name)
+                with activity_log(self.activity.emit) as (log, save):
+                    log(f"Batch {index} of {len(pending)} — {batch.name}")
+                    missing = next((p for p in self.sources if not p.exists()), None)
+                    if missing:
+                        batch.summary = "Source missing · retry"
+                        log(f"Waiting for missing source — {missing}")
+                    else:
+                        folder, counts = self.export(log, cache)
+                        if folder is not None:
+                            save(folder)
+                        if counts["empty"]:
+                            batch.summary = "No photos · retry"
+                            save_queue(settings, batches)
+                            continue
+                        if folder is None or counts["remaining"]:
+                            break
+                        batch.output = str(folder)
+                        batch.summary = f"{counts['exported']} saved · {counts['error']} errors"
+                        totals.update(counts)
+                        completed += 1
+                    save_queue(settings, batches)
+        waiting = len(pending) - completed
+        state = "Queue stopped" if self.isInterruptionRequested() else "Queue finished"
+        summary = (f"{state}  ·  {completed} batches completed  ·  {totals['exported']} saved"
+                   f"  ·  {totals['error']} errors  ·  {waiting} waiting")
+        self.activity.emit(summary)
+        self.queue_done.emit(summary, self.destination if completed else None, not waiting)
+
     def export(self, log, cache):
         faces = FaceScan(self.face_mode, self.confidence) if self.face_mode != "off" else None
         skipped = {}
@@ -58,7 +109,15 @@ class Export(QThread):
         files, errors, groups = analyze(self.sources, self.limit, self.scanning.emit,
                                         self.isInterruptionRequested, log=log,
                                         grouping=self.grouping.emit, cache=cache, faces=faces)
-        if groups and not self.isInterruptionRequested():
+        if self.isInterruptionRequested():
+            return None, Counter()
+        if self.queue_store and not files and not errors:
+            log("No supported photos found. Skipping empty batch.")
+            return None, Counter(empty=1)
+        if groups and self.queue_store:
+            self.choices = [{group[0].path} for group in groups]
+            log(f"Using recommendations for {len(groups)} groups")
+        elif groups:
             log("Waiting for your review before exporting")
             self.review.emit((groups, cache.preview))
             while not self.decided.wait(.1):
@@ -67,6 +126,7 @@ class Export(QThread):
             if self.choices is None or self.isInterruptionRequested():
                 log("Review cancelled. Analysis and resized copies are saved for next time.")
                 return None, Counter()
+        if groups and not self.isInterruptionRequested():
             skipped = exclusions(groups, self.choices)
             for number, selected in enumerate(self.choices, 1):
                 names = ", ".join(path.name for path in sorted(selected))
@@ -141,6 +201,8 @@ class Window(QWidget):
         header.addLayout(title, 1)
         label(title, "Photo Deduplicator", "heading")
         label(title, "Remove duplicates and export resized copies at about 1 MP.", "hint", True)
+        self.queue_button = button(header, "Batch queue", self.manage_queue)
+        self.refresh_queue()
         label(header, "●   Runs locally", "badge")
 
         body = row(box, 18)
@@ -428,7 +490,38 @@ class Window(QWidget):
             self.settings.setValue("cacheParent", path)
             self.refresh_cache()
 
-    def start_or_stop(self):
+    def queue_settings(self):
+        if self.settings.organizationName():
+            return self.settings.organizationName(), self.settings.applicationName()
+        return self.settings.fileName(), self.settings.format()
+
+    def refresh_queue(self):
+        self.settings.sync()
+        count = sum(not b.output for b in load_queue(self.settings))
+        self.queue_button.setText(f"Batch queue ({count})" if count else "Batch queue")
+
+    def manage_queue(self):
+        dialog = BatchDialog(self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        self.refresh_queue()
+        dialog.deleteLater()
+        if accepted:
+            self.start_or_stop(queued=True)
+
+    def batch_started(self, index, total, name):
+        self.log_title.setText(f"Batch {index} of {total}")
+        self.log_title.setToolTip(name)
+        self.progress.setRange(0, 0)
+        self.status.setText(f"Looking for photos in {name[:48]}…")
+
+    def queue_done(self, message, folder, finished):
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100 if finished else 0)
+        self.status.setText(message)
+        self.output = folder
+        self.open_folder.setVisible(folder is not None)
+
+    def start_or_stop(self, *, queued=False):
         if self.job is not None:
             self.job.requestInterruption()
             self.action.setEnabled(False)
@@ -437,13 +530,19 @@ class Window(QWidget):
         self.open_folder.hide()
         for button in self.choices:
             button.setEnabled(False)
-        self.action.setText("Stop")
+        self.action.setEnabled(True)
+        self.action.setText("Stop queue" if queued else "Stop")
+        self.log_title.setText("Activity")
+        self.log_title.setToolTip("")
         self.progress.setRange(0, 0)
         self.status.setText("Looking for photos…")
         mode = self.mode.currentText()
         self.job = Export(self.files.copy(), self.destination, mode,
                           0 if mode == "Exact" else self.slider.value(), self.cache_parent,
-                          self.face_mode.currentData(), self.confidence.value())
+                          self.face_mode.currentData(), self.confidence.value(),
+                          self.queue_settings() if queued else None)
+        self.job.batch_started.connect(self.batch_started)
+        self.job.queue_done.connect(self.queue_done)
         self.activity.clear()
         self.available = cpu_count()
         self.cpu_meter = CpuMeter()
@@ -499,7 +598,8 @@ class Window(QWidget):
             button.setEnabled(True)
         self.confidence.setEnabled(self.face_mode.currentData() != "off")
         self.slider.setEnabled(self.mode.currentText() != "Exact")
-        self.action.setEnabled(True)
+        self.refresh_queue()
+        self.action.setEnabled(bool(self.files))
         self.action.setText("Deduplicate and resize")
 
     def closeEvent(self, event):

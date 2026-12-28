@@ -4,6 +4,34 @@ Double-click **Photo Deduplicator.command** on this Mac. Drag local photos
 or folders into the window, or use **Add photos** and **Add folder**.
 Choose the destination with **Change…**, then **Deduplicate and resize**.
 
+## Unattended batch queue
+
+1. Set the destination, cache, matching mode and face filter in the main window.
+2. Open **Batch queue**. Drop several folders there to queue one batch per
+   folder. Alternatively, select folders in the main window first, then
+   choose **Add selection as one** to compare photos across those folders,
+   or **Add separately** for independent exports.
+3. Choose **Run queue**. The app processes waiting batches in order. Each
+   batch uses the current settings and automatically accepts recommendations.
+   Exact mode keeps all visually distinct photos. The normal main-window
+   export still offers manual review.
+4. Reopen **Batch queue** after the run to see results and open each output.
+   Removing a row or clearing finished entries leaves exported photos intact.
+
+Each batch gets its own dated folder, report and activity log. Separate
+batches do not compare photos against previous batches. Avoid queuing a
+folder and its subfolders separately. Successful batches release temporary
+resized copies before the next batch. Outputs, previews and the index still
+accumulate. A single large folder is processed as one batch.
+
+**Stop queue** preserves completed entries and leaves unfinished work waiting.
+After reopening the app, check your settings and choose **Run queue** again.
+Use the same settings, cache and destination to resume a partial export.
+Missing or empty sources stay waiting while other batches run. Individual
+photo errors appear in the report. A storage failure stops the queue.
+On macOS the app requests that the system stay awake while the queue runs.
+Keep the laptop plugged in with its lid open and external drives connected.
+
 ## Working with large libraries
 
 Choose **Cache location…** before starting to use an existing local folder
